@@ -100,7 +100,7 @@ KIT_INC   := -Ikit_spirv -Ikit_spirv/src
 VK_INC    := -Iinclude -Isrc -Ikit_spirv
 VK_CXX    := $(BS_PATRON_CXXFLAGS) -DBS_OSX_DEPLOYMENT_MAJOR=26
 
-.PHONY: all audit test install clean
+.PHONY: all audit test corpus-bench install clean
 
 all: $(BUNDLE_BIN)
 
@@ -165,6 +165,10 @@ test: all
 	else \
 	  echo "[PASS] test_p_vk_khronos_bridge_gpu compiled cleanly against SDK (set BLACKSMITH_VK_KHRONOS_LIB to execute borrowed Khronos bridge)"; \
 	fi
+
+corpus-bench: $(LIB_KIT) $(BS_SDK_HOST_LIB) | $(OBJ) $(BUILD)
+	$(BS_CC) $(BS_HOST_CFLAGS) -Ikit_spirv -c tools/p_vk_smelter_corpus_bench.c -o $(OBJ)/p_vk_smelter_corpus_bench.o
+	$(BS_CXX) $(OBJ)/p_vk_smelter_corpus_bench.o $(LIB_KIT) $(BS_HOST_LDFLAGS) -o $(BUILD)/p_vk_smelter_corpus_bench
 
 install: all
 	@mkdir -p "$(DESTDIR)$(PATRONS_INSTALL_DIR)"
