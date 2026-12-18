@@ -12,6 +12,7 @@
 #include "bs_nibbler.h"
 #include "bs_bellows_mem_ops.h"
 #include "bs_forge_resource_contract.h"
+#include "bs_forge_temper_contract.h"
 
 #include <stddef.h>
 
@@ -76,6 +77,7 @@ struct vk_mem_bda_vec {
 
 struct p_vk_kit_buffer {
     const bs_forge_resource_service_v1_t *res_svc;
+    const bs_forge_temper_service_v1_t   *temper_svc;
     bs_nibbler_t                         *nibbler;
     bs_lock_t                             tbl_lock;
     struct vk_mem_slab_ent               *slabs;
@@ -124,6 +126,15 @@ static void mm_fire_bda(vk_mem_bda_cb_t cb, void *ctx, const struct vk_mem_bda_n
 }
 
 /* ---------------- Resource Contract & Seqlock Helpers ---------------- */
+
+static uint64_t mm_max_slab_bytes(const p_vk_kit_buffer_t *mm) {
+    uint64_t cap = VK_MEM_MAX_SLAB_BYTES;
+    if (mm && mm->temper_svc && mm->temper_svc->vt && mm->temper_svc->vt->clamp_buffer_bytes) {
+        uint64_t c = mm->temper_svc->vt->clamp_buffer_bytes(mm->temper_svc->temper, cap);
+        if (c > 0ull && c < cap) cap = c;
+    }
+    return cap;
+}
 
 static bs_buf_id mm_create_buf(const p_vk_kit_buffer_t *mm, uint64_t byte_size,
                                const void *init_data, uint32_t init_len) {
@@ -211,12 +222,14 @@ static void mm_vbuf_dec_slab_bound_locked(p_vk_kit_buffer_t *mm, const struct vk
 }
 
 static void mm_slab_ensure_dev_buf_locked(p_vk_kit_buffer_t *mm, struct vk_mem_slab_ent *sl) {
+    uint64_t max_slab = mm_max_slab_bytes(mm);
     if (!sl || BS_BUF_ID_IS_VALID(sl->buf_id) ||
-        sl->byte_size == 0ull || sl->byte_size > VK_MEM_MAX_SLAB_BYTES) {
+        sl->byte_size == 0ull || sl->byte_size > max_slab) {
         return;
     }
     uint64_t bsz = (sl->byte_size + 15ull) & ~15ull;
     if (bsz < 256ull) bsz = 256ull;
+    if (bsz > max_slab) bsz = max_slab;
     sl->buf_id = mm_create_buf(mm, bsz, NULL, 0u);
 }
 
@@ -226,6 +239,7 @@ static int mm_vbuf_materialize_dev_locked(p_vk_kit_buffer_t *mm, uint32_t vbuf_i
     if (!vb || !vb->valid) return 0;
     if (BS_BUF_ID_IS_VALID(vb->buf_id)) return 1;
     uint64_t bsz = vb->byte_size ? (((uint64_t)vb->byte_size + 15ull) & ~15ull) : 256ull;
+    if (bsz > mm_max_slab_bytes(mm)) return 0;
     bs_buf_id bid = mm_create_buf(mm, bsz, NULL, 0u);
     if (!BS_BUF_ID_IS_VALID(bid)) {
         bs_nibbler_fault(mm->nibbler, "subsys.vk", BS_NIB_LEVEL_ERROR, "kit_buf_create_fail",
@@ -263,12 +277,14 @@ static int mm_vbuf_get_info_locked(const p_vk_kit_buffer_t *mm, uint32_t vbuf_id
 /* ---------------- Lifecycle, BDA, Retire & UMA Pool ---------------- */
 
 p_vk_kit_buffer_t *p_vk_kit_buffer_create(const bs_forge_resource_service_v1_t *res_svc,
+                                          const bs_forge_temper_service_v1_t *temper_svc,
                                           bs_nibbler_t *nibbler) {
     if (!res_svc || !res_svc->vt) return NULL;
     p_vk_kit_buffer_t *mm = (p_vk_kit_buffer_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*mm));
     if (!mm) return NULL;
-    mm->res_svc  = res_svc;
-    mm->nibbler  = nibbler;
+    mm->res_svc    = res_svc;
+    mm->temper_svc = temper_svc;
+    mm->nibbler    = nibbler;
     mm->tbl_lock = (bs_lock_t)BS_LOCK_INIT;
     return mm;
 }
@@ -359,8 +375,10 @@ int p_vk_kit_buffer_slab_create_shared(p_vk_kit_buffer_t *mm, uint32_t slab_id, 
                                   uint64_t byte_size, const char *import_path_or_null,
                                   void *external_host_ptr_or_null, uint64_t retire_frame) {
     if (!mm || !mm->res_svc || !mm->res_svc->vt || slab_id == 0u || slab_id >= VK_MEM_MAX_SLABS) return 0;
-    if (byte_size > VK_MEM_MAX_SLAB_BYTES) return 0;
+    uint64_t max_slab = mm_max_slab_bytes(mm);
+    if (byte_size > max_slab) return 0;
     uint64_t aligned_sz = byte_size ? ((byte_size + 16383ull) & ~16383ull) : 16384ull;
+    if (aligned_sz > max_slab) aligned_sz = byte_size ? byte_size : max_slab;
 
     bs_buf_id bid = { 0ull };
     if (external_host_ptr_or_null) {
@@ -422,7 +440,7 @@ int p_vk_kit_buffer_slab_create_shared(p_vk_kit_buffer_t *mm, uint32_t slab_id, 
 
 int p_vk_kit_buffer_slab_create_device(p_vk_kit_buffer_t *mm, uint32_t slab_id, uint32_t slab_gen,
                                   uint64_t byte_size, uint64_t retire_frame) {
-    if (!mm || slab_id == 0u || slab_id >= VK_MEM_MAX_SLABS || byte_size > VK_MEM_MAX_SLAB_BYTES) return 0;
+    if (!mm || slab_id == 0u || slab_id >= VK_MEM_MAX_SLABS || byte_size > mm_max_slab_bytes(mm)) return 0;
     uint64_t budget = 0ull, usage = 0ull;
     if (mm->res_svc && mm->res_svc->vt && mm->res_svc->vt->get_budget_usage) {
         mm->res_svc->vt->get_budget_usage(mm->res_svc->res, &budget, &usage);

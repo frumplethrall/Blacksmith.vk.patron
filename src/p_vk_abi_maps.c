@@ -4,6 +4,7 @@
  * Compiled with -fvisibility=hidden (ZERO exported symbols, ZERO mutable globals).
  */
 #include "p_vk_abi_maps.h"
+#include "bs_abi_temper.h"
 #include "bs_core_abi.h"
 #include "bs_smelter.h"
 #include "bs_bellows_mem_ops.h"
@@ -861,12 +862,17 @@ int vk_viewport_covers_extent(float vx, float vy, float vw, float vh, uint32_t e
             vw >= (float)ext_w - 0.5f && vh >= (float)ext_h - 0.5f) ? 1 : 0;
 }
 
-void vk_mtl_sanitize_tex_desc(const bs_forge_frame_contract_v1_t *frame, bs_core_texture_desc_t *at) {
+void vk_mtl_sanitize_tex_desc(const bs_forge_frame_contract_v1_t *frame,
+                              const bs_temper_profile_t *tp,
+                              bs_core_texture_desc_t *at) {
     if (!at) return;
+    uint32_t max_2d     = (tp && tp->max_tex_dim_2d)       ? tp->max_tex_dim_2d       : 16384u;
+    uint32_t max_3d     = (tp && tp->max_tex_dim_3d)       ? tp->max_tex_dim_3d       : 2048u;
+    uint32_t max_layers = (tp && tp->max_tex_array_layers) ? tp->max_tex_array_layers : 2048u;
     if (at->width == 0u) at->width = 1u;
     if (at->height == 0u) at->height = 1u;
-    if (at->width > 16384u) at->width = 16384u;
-    if (at->height > 16384u) at->height = 16384u;
+    if (at->width > max_2d) at->width = max_2d;
+    if (at->height > max_2d) at->height = max_2d;
     uint32_t pf = at->pixel_format ? at->pixel_format : BS_CORE_FMT_RGBA8_UNORM;
     at->pixel_format = pf;
 
@@ -880,15 +886,15 @@ void vk_mtl_sanitize_tex_desc(const bs_forge_frame_contract_v1_t *frame, bs_core
     uint32_t layers   = (at->usage_flags >> 16) & 0xFFFFu;
 
     if (sc <= 1u && tex_type == 3u) {
-        if (at->width > 2048u)  at->width  = 2048u;
-        if (at->height > 2048u) at->height = 2048u;
-        if (layers == 0u)       layers     = 1u;
-        if (layers > 2048u)     layers     = 2048u;
+        if (at->width > max_3d)  at->width  = max_3d;
+        if (at->height > max_3d) at->height = max_3d;
+        if (layers == 0u)        layers     = 1u;
+        if (layers > max_3d)     layers     = max_3d;
     }
     uint32_t max_dim = (at->width > at->height) ? at->width : at->height;
     if (tex_type == 3u && layers > max_dim) max_dim = layers;
     uint32_t max_mips = 1u;
-    while ((1u << max_mips) <= max_dim && max_mips < 15u) max_mips++;
+    while ((1u << max_mips) <= max_dim && max_mips < 17u) max_mips++;
     uint32_t mips = at->mip_levels ? at->mip_levels : 1u;
     if (mips > max_mips) mips = max_mips;
     if (sc > 1u) mips = 1u;
@@ -897,28 +903,30 @@ void vk_mtl_sanitize_tex_desc(const bs_forge_frame_contract_v1_t *frame, bs_core
     if (sc > 1u) {
         u_low &= ~(4u | 8u);
         if (tex_type == 1u && layers > 1u) {
-            if (layers > 2048u) layers = 2048u;
+            if (layers > max_layers) layers = max_layers;
         } else {
             tex_type = 0u;
             layers   = 0u;
         }
     } else if (tex_type == 3u) {
         if (layers == 0u) layers = 1u;
-        if (layers > 2048u) layers = 2048u;
+        if (layers > max_3d) layers = max_3d;
         u_low &= ~32u;
     } else if (tex_type == 2u) {
         if (at->width != at->height) {
             if (layers > 1u) {
                 tex_type = 1u;
-                if (layers > 2048u) layers = 2048u;
+                if (layers > max_layers) layers = max_layers;
             } else {
                 tex_type = 0u;
                 layers   = 0u;
             }
         } else if (layers > 6u) {
             uint32_t cubes = layers / 6u;
+            uint32_t max_cubes = max_layers / 6u;
+            if (max_cubes == 0u) max_cubes = 1u;
             if (cubes == 0u) cubes = 1u;
-            if (cubes > 2048u) cubes = 2048u;
+            if (cubes > max_cubes) cubes = max_cubes;
             layers = (cubes > 1u) ? (cubes * 6u) : 0u;
         } else {
             layers = 0u;
@@ -926,7 +934,7 @@ void vk_mtl_sanitize_tex_desc(const bs_forge_frame_contract_v1_t *frame, bs_core
     } else if (tex_type == 1u || layers > 1u) {
         tex_type = 1u;
         if (layers == 0u) layers = 1u;
-        if (layers > 2048u) layers = 2048u;
+        if (layers > max_layers) layers = max_layers;
     } else {
         tex_type = 0u;
         layers   = 0u;

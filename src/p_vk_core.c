@@ -17,6 +17,7 @@
 #include "bs_forge_resource_contract.h"
 #include "bs_forge_shader_contract.h"
 #include "bs_forge_sync_contract.h"
+#include "bs_forge_temper_contract.h"
 #include "bs_forge_window_contract.h"
 #include "bs_smelter.h"
 #include "bs_cast_vol.h"
@@ -53,9 +54,7 @@ _Static_assert(VK_WIRE_MAX_COLOR_ATTS == BS_CORE_MAX_COLOR_ATTS, "VK_WIRE_MAX_CO
 _Static_assert(VK_WIRE_MAX_SPECS == P_VK_BIND_MAX_SPECS, "VK_WIRE_MAX_SPECS must match P_VK_BIND_MAX_SPECS");
 _Static_assert(VK_MAX_PULL_BINDS == P_VK_BIND_MAX_PULL_BINDS, "VK_MAX_PULL_BINDS must match P_VK_BIND_MAX_PULL_BINDS");
 _Static_assert(sizeof(vk_wire_spec_const_t) == sizeof(p_vk_kit_spirv_spec_const_t), "vk_wire_spec_const_t must match p_vk_kit_spirv_spec_const_t");
-
 #include "bs_bellows_os.h"
-
 #include <stdio.h>
 #include <string.h>
 
@@ -102,6 +101,7 @@ typedef struct vk_subsys_ctx {
     const bs_forge_pso_service_v1_t      *pso_svc;
     const bs_forge_frame_service_v1_t    *frame_svc;
     const bs_forge_window_service_v1_t   *win_svc;
+    const bs_forge_temper_service_v1_t   *temper_svc;
     bs_display_metrics_t                  live_disp_metrics;
     struct bs_core_cmd                   *core_cmd;
     bs_nibbler_t                         *nibbler;
@@ -758,7 +758,7 @@ static int vk_init_core_and_engines(vk_subsys_ctx_t *s) {
     s->shader_svc  = bs_forge_lookup_shader_v1(&s->svc);
     s->pso_svc     = bs_forge_lookup_pso_v1(&s->svc);
     s->frame_svc   = bs_forge_lookup_frame_v1(&s->svc);
-    s->win_svc     = bs_forge_lookup_window_v1(&s->svc);
+    s->win_svc     = bs_forge_lookup_window_v1(&s->svc); s->temper_svc = bs_forge_lookup_temper_v1(&s->svc);
     s->core_cmd    = s->frame_svc ? s->frame_svc->cmd : NULL;
     if (s->res_svc && s->res_svc->vt->get_caps) {
         bs_core_caps_t cc;
@@ -773,7 +773,7 @@ static int vk_init_core_and_engines(vk_subsys_ctx_t *s) {
     }
     s->fake_nv = (uint8_t)(s->cfg.fake_nv || s->cfg.enable_dlss);
     if (s->res_svc) {
-        s->mm = p_vk_kit_buffer_create(s->res_svc, s->nibbler);
+        s->mm = p_vk_kit_buffer_create(s->res_svc, s->temper_svc, s->nibbler);
         if (!s->mm) return BS_FORGE_ERR_NOMEM;
         p_vk_kit_buffer_set_bda_callback(s->mm, vk_mem_bda_cb, s);
     }
@@ -811,7 +811,7 @@ static int vk_init_core_and_engines(vk_subsys_ctx_t *s) {
     };
     s->sync = p_vk_kit_sync_create(&sqd);
     if (!s->sync) return BS_FORGE_ERR_NOMEM;
-    uint64_t mem_bytes = bs_os_phys_mem_bytes();
+    uint64_t mem_bytes = (s->temper_svc && s->temper_svc->profile && s->temper_svc->profile->phys_mem_bytes) ? s->temper_svc->profile->phys_mem_bytes : bs_os_phys_mem_bytes();
     s->uma_total_bytes = (mem_bytes > 0ull) ? mem_bytes : (16ull * 1024ull * 1024ull * 1024ull);
     s->vol = bs_forge_frame_create_cast_vol_v1(&s->svc, s->rg, BS_CAST_VOL_DEFAULT_SCRATCH_SZ, &s->vol_vt);
     if (!s->vol || !s->vol_vt) return BS_FORGE_ERR_NOMEM;
@@ -820,7 +820,7 @@ static int vk_init_core_and_engines(vk_subsys_ctx_t *s) {
 
 static int vk_init_managers(vk_subsys_ctx_t *s) {
     p_vk_images_deps_t tdeps = {
-        s->sync_svc, s->res_svc, &s->frame, s->mm, s->rg, s->anvil_stream, s->vol, s->vol_vt,
+        s->sync_svc, s->res_svc, s->temper_svc, &s->frame, s->mm, s->rg, s->anvil_stream, s->vol, s->vol_vt,
         (int)s->cfg.tbdr_opt, vk_tex_get_enc_cb, vk_pass_quiesce_cb, vk_tex_safe_retire_fn_cb, s, s->nibbler
     };
     s->tex = p_vk_images_create(&tdeps);
@@ -836,7 +836,7 @@ static int vk_init_managers(vk_subsys_ctx_t *s) {
     int has_cap = (s->cfg.cap_dir[0] != '\0');
     p_vk_shader_sched_deps_t cdeps;
     bs_mem_zero(NULL, &cdeps, sizeof(cdeps));
-    cdeps.svc = &s->svc;
+    cdeps.svc = &s->svc; cdeps.temper_svc = s->temper_svc;
     cdeps.pipes = s->pipes; cdeps.frame = &s->frame; cdeps.core_cmd = s->core_cmd;
     cdeps.mem = NULL; cdeps.nibbler = s->nibbler; cdeps.core_caps_flags = s->core_caps_flags; cdeps.core_hw_features = s->core_hw_features; cdeps.pcache = s->pcache;
     cdeps.host_ctx = s->svc.host_ctx;
@@ -916,7 +916,7 @@ static int vk_init_exec_pipeline(vk_subsys_ctx_t *s) {
     };
     s->transfer = vk_transfer_exec_create(&txdeps);
     vk_device_query_deps_t dqdeps = {
-        &s->frame, s->res_svc, s->mm,
+        &s->frame, s->res_svc, s->temper_svc, s->mm,
         s->pcache, s->sync, s->tex, s->comp, s->rp, s->desc, s->rt_mgr,
         s->core_caps_flags, s->uma_total_bytes, s->fake_nv,
         vk_dq_get_display_cb, vk_tx_uma_ptr_cb, vk_dq_emit_return_cb,

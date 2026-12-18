@@ -20,6 +20,7 @@ extern "C" {
 
 typedef struct bs_forge_frame_contract_v1   bs_forge_frame_contract_v1_t;
 typedef struct bs_forge_resource_service_v1 bs_forge_resource_service_v1_t;
+typedef struct bs_forge_temper_service_v1   bs_forge_temper_service_v1_t;
 typedef struct bs_display_metrics bs_display_metrics_t;
 typedef struct p_vk_kit_buffer         p_vk_kit_buffer_t;
 typedef struct p_vk_disk_cache      p_vk_disk_cache_t;
@@ -35,6 +36,7 @@ typedef struct vk_device_query vk_device_query_t;
 typedef struct vk_device_query_deps {
     const bs_forge_frame_contract_v1_t   *frame;
     const bs_forge_resource_service_v1_t *res_svc;
+    const bs_forge_temper_service_v1_t   *temper_svc;
     p_vk_kit_buffer_t           *mm;
     p_vk_disk_cache_t        *pcache;
     p_vk_kit_sync_t      *sync;

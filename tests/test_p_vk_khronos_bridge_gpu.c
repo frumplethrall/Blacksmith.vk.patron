@@ -3,8 +3,8 @@
  * Real-boundary native host GPU verification for Kind #4:
  *   "vk.v1" Borrowed Khronos Vulkan 1.4 Dispatch Bridge.
  *
- * Links STRICTLY against libblacksmith_host.dylib (zero libbs_ingress.a, zero
- * libpatrons.a, zero libbs_vulkan_icd.dylib), dynamically loads p_vk.dylib via
+ * Links STRICTLY against blacksmith.bsmith (zero libbs_ingress.a, zero
+ * libpatrons.a, zero blacksmith_vk_icd.bsmith), dynamically loads vk.patron via
  * bs_host_load_plugin(), looks up "vk.v1", obtains its borrowed Khronos bridge,
  * and proves real Vulkan 1.4 GPU work executes on the EXACT SAME bs_core_t with
  * zero double-boot, zero Metal validation warnings, and clean sequential re-borrow.
@@ -12,6 +12,7 @@
 #include <vulkan/vulkan.h>
 
 #include "bs_bellows_mem_ops.h"
+#include "bs_bellows_os.h"
 #include "bs_core.h"
 #include "bs_shopkeep_host.h"
 #include "p_vk_contract.h"
@@ -411,9 +412,151 @@ static int run_borrowed_session(bs_core_t *core, const p_vk_khronos_bridge_v1_t 
     return 0;
 }
 
+static void run_temper_override_checks(const char *patron_path) {
+    /* K8: apple_m1 downward clamp -> Vulkan reports Apple M1 + maxImageDimension2D == 16384 */
+    bs_host_create_info_t hci;
+    (void)bs_mem_zero(NULL, &hci, sizeof(hci));
+    hci.size            = (uint32_t)sizeof(hci);
+    hci.abi_version     = BS_HOST_ABI_VERSION;
+    hci.width           = 64u;
+    hci.height          = 64u;
+    hci.window_mode     = BS_HOST_WINDOW_HEADLESS;
+    hci.async_workers   = 1u;
+    hci.temper_override = "apple_m1";
+    bs_host_t *h1 = bs_host_create(&hci);
+    CHECK(h1 != NULL, "K8a bs_host_create(temper_override=apple_m1)");
+    if (h1) {
+        uint32_t sid = 0u;
+        int lrc = bs_host_load_plugin(h1, patron_path, &sid);
+        p_vk_service_v1_t *vk = (p_vk_service_v1_t *)bs_host_lookup_service(h1, P_VK_SERVICE_NAME);
+        p_vk_khronos_bridge_v1_t br;
+        (void)bs_mem_zero(NULL, &br, sizeof(br));
+        if (lrc == BS_FORGE_OK && vk && vk->get_khronos_bridge &&
+            vk->get_khronos_bridge(vk->ctx, &br) == BS_FORGE_OK) {
+            VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3 };
+            VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
+            void *raw_inst = NULL;
+            if (br.create_borrowed_instance(br.bridge_ctx, &ici, &raw_inst) == (int)VK_SUCCESS && raw_inst) {
+                VkInstance inst = (VkInstance)raw_inst;
+                vk_procs_t p;
+                load_inst_procs(&p, br.get_instance_proc_addr, inst);
+                uint32_t n = 1u;
+                VkPhysicalDevice pd = VK_NULL_HANDLE;
+                VkPhysicalDeviceProperties props;
+                (void)bs_mem_zero(NULL, &props, sizeof(props));
+                if (p.enum_phys(inst, &n, &pd) == VK_SUCCESS && pd) p.get_props(pd, &props);
+                CHECK(strstr(props.deviceName, "Apple M1") != NULL && props.limits.maxImageDimension2D == 16384u,
+                      "K8b apple_m1 Temper propagates to VkPhysicalDeviceProperties (device='%s' max2D=%u)",
+                      props.deviceName, props.limits.maxImageDimension2D);
+                p.destroy_inst(inst, NULL);
+            } else {
+                CHECK(0, "K8b apple_m1 create_borrowed_instance failed");
+            }
+        } else {
+            CHECK(0, "K8b apple_m1 vk.patron bridge load failed");
+        }
+        bs_host_destroy(h1);
+    }
+
+    /* K9: Custom .temper file with max_buffer_bytes=64 MiB -> clamped maxStorageBufferRange + slab reject */
+    const char *tf = "/tmp/bs_test_vk_temper_clamp.temper";
+    const char *body = "base=apple_m1\nmax_buffer_bytes=67108864\n";
+    int wrc = bs_os_write_file_atomic(tf, body, strlen(body));
+    CHECK(wrc == 0, "K9a wrote custom .temper clamp file rc=%d", wrc);
+    if (wrc == 0) {
+        bs_host_create_info_t hci2;
+        (void)bs_mem_zero(NULL, &hci2, sizeof(hci2));
+        hci2.size            = (uint32_t)sizeof(hci2);
+        hci2.abi_version     = BS_HOST_ABI_VERSION;
+        hci2.width           = 64u;
+        hci2.height          = 64u;
+        hci2.window_mode     = BS_HOST_WINDOW_HEADLESS;
+        hci2.async_workers   = 1u;
+        hci2.temper_override = tf;
+        bs_host_t *h2 = bs_host_create(&hci2);
+        CHECK(h2 != NULL, "K9b bs_host_create(custom 64 MiB .temper)");
+        if (h2) {
+            uint32_t sid2 = 0u;
+            int lrc2 = bs_host_load_plugin(h2, patron_path, &sid2);
+            p_vk_service_v1_t *vk2 = (p_vk_service_v1_t *)bs_host_lookup_service(h2, P_VK_SERVICE_NAME);
+            p_vk_khronos_bridge_v1_t br2;
+            (void)bs_mem_zero(NULL, &br2, sizeof(br2));
+            if (lrc2 == BS_FORGE_OK && vk2 && vk2->get_khronos_bridge &&
+                vk2->get_khronos_bridge(vk2->ctx, &br2) == BS_FORGE_OK) {
+                VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3 };
+                VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
+                void *raw_inst = NULL;
+                if (br2.create_borrowed_instance(br2.bridge_ctx, &ici, &raw_inst) == (int)VK_SUCCESS && raw_inst) {
+                    VkInstance inst = (VkInstance)raw_inst;
+                    vk_procs_t p;
+                    load_inst_procs(&p, br2.get_instance_proc_addr, inst);
+                    uint32_t n = 1u;
+                    VkPhysicalDevice pd = VK_NULL_HANDLE;
+                    VkPhysicalDeviceProperties props;
+                    (void)bs_mem_zero(NULL, &props, sizeof(props));
+                    if (p.enum_phys(inst, &n, &pd) == VK_SUCCESS && pd) p.get_props(pd, &props);
+                    CHECK(props.limits.maxStorageBufferRange == 67108864u,
+                          "K9c .temper max_buffer_bytes=64MiB clamps maxStorageBufferRange=%u",
+                          props.limits.maxStorageBufferRange);
+
+                    float qp = 1.0f;
+                    VkDeviceQueueCreateInfo qci = {
+                        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                        .queueFamilyIndex = 0u, .queueCount = 1u, .pQueuePriorities = &qp,
+                    };
+                    VkDeviceCreateInfo dci = {
+                        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                        .queueCreateInfoCount = 1u, .pQueueCreateInfos = &qci,
+                    };
+                    VkDevice dev = VK_NULL_HANDLE;
+                    if (pd && p.create_dev(pd, &dci, NULL, &dev) == VK_SUCCESS && dev) {
+                        load_dev_procs(&p, dev);
+                        VkPhysicalDeviceMemoryProperties mp;
+                        (void)bs_mem_zero(NULL, &mp, sizeof(mp));
+                        p.get_mem_props(pd, &mp);
+                        uint32_t mti = find_host_mem_type(&mp, 0xFFFFFFFFu);
+
+                        VkDeviceMemory big_m = VK_NULL_HANDLE;
+                        VkMemoryAllocateInfo big_ai = {
+                            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                            .allocationSize = 128ull * 1024ull * 1024ull,
+                            .memoryTypeIndex = mti,
+                        };
+                        VkResult big_rc = p.alloc_mem(dev, &big_ai, NULL, &big_m);
+                        if (big_m != VK_NULL_HANDLE) p.free_mem(dev, big_m, NULL);
+
+                        VkDeviceMemory ok_m = VK_NULL_HANDLE;
+                        VkMemoryAllocateInfo ok_ai = {
+                            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                            .allocationSize = 64ull * 1024ull,
+                            .memoryTypeIndex = mti,
+                        };
+                        VkResult ok_rc = p.alloc_mem(dev, &ok_ai, NULL, &ok_m);
+                        if (ok_m != VK_NULL_HANDLE) p.free_mem(dev, ok_m, NULL);
+
+                        CHECK(big_rc != VK_SUCCESS && ok_rc == VK_SUCCESS,
+                              "K9d vkAllocateMemory enforces 64MiB Temper buffer clamp (128MiB rc=%d, 64KiB rc=%d)",
+                              (int)big_rc, (int)ok_rc);
+                        p.destroy_dev(dev, NULL);
+                    } else {
+                        CHECK(0, "K9d vkCreateDevice failed under custom .temper");
+                    }
+                    p.destroy_inst(inst, NULL);
+                } else {
+                    CHECK(0, "K9c custom .temper create_borrowed_instance failed");
+                }
+            } else {
+                CHECK(0, "K9c custom .temper vk.patron bridge load failed");
+            }
+            bs_host_destroy(h2);
+        }
+        (void)bs_os_unlink(tf);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc < 2 || !argv[1] || !argv[1][0]) {
-        fprintf(stderr, "Usage: %s <path/to/p_vk.dylib>\n", argv[0]);
+        fprintf(stderr, "Usage: %s <path/to/vk.patron>\n", argv[0]);
         return 2;
     }
 
@@ -433,7 +576,7 @@ int main(int argc, char **argv) {
     uint32_t vk_subsys_id = 0u;
     int lrc = bs_host_load_plugin(host, argv[1], &vk_subsys_id);
     CHECK(lrc == BS_FORGE_OK && vk_subsys_id != 0u,
-          "K0b dynamically loaded p_vk.dylib via bs_host_load_plugin rc=%d id=%u", lrc, vk_subsys_id);
+          "K0b dynamically loaded vk.patron via bs_host_load_plugin rc=%d id=%u", lrc, vk_subsys_id);
 
     bs_cap_info_v1_t cap;
     (void)bs_mem_zero(NULL, &cap, sizeof(cap));
@@ -453,7 +596,7 @@ int main(int argc, char **argv) {
     if (brc != BS_FORGE_OK) { bs_host_destroy(host); return 1; }
 
     /* K1b: Verify fail-closed unborrowed guard — calling global vkCreateInstance directly
-     * on libbs_vk_khronos.dylib must fail closed (never silently double-boot Core/Host). */
+     * on blacksmith_vk_khronos.bsmith must fail closed (never silently double-boot Core/Host). */
     PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)(void *)bridge.get_instance_proc_addr;
     PFN_vkCreateInstance raw_ci = (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance");
     VkInstance unborrowed = VK_NULL_HANDLE;
@@ -468,7 +611,15 @@ int main(int argc, char **argv) {
     /* K7: After vkDestroyInstance, host bs_core_t and vk.v1 must still be alive & reusable. */
     (void)run_borrowed_session(core, &bridge, 0xCAFE0000u, 0, "K7 session2_reborrow");
 
+    const bs_temper_profile_t *tp = bs_host_get_temper_profile(host);
+    CHECK(tp != NULL && tp->chip_name[0] != '\0' && tp->max_tex_dim_2d >= 16384u,
+          "K7b live host Temper profile active (%s / Apple%u / max2D=%u)",
+          tp ? tp->chip_name : "null", tp ? tp->apple_gpu_family : 0u, tp ? tp->max_tex_dim_2d : 0u);
+
     bs_host_destroy(host);
+
+    run_temper_override_checks(argv[1]);
+
     printf("P_VK_KHRONOS_BRIDGE_GPU: fails=%d\n", g_fails);
     return (g_fails == 0) ? 0 : 1;
 }

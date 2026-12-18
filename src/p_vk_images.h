@@ -25,6 +25,7 @@ typedef struct p_vk_kit_buffer                   p_vk_kit_buffer_t;
 typedef struct bs_nibbler                   bs_nibbler_t;
 typedef struct bs_forge_sync_service_v1     bs_forge_sync_service_v1_t;
 typedef struct bs_forge_resource_service_v1 bs_forge_resource_service_v1_t;
+typedef struct bs_forge_temper_service_v1   bs_forge_temper_service_v1_t;
 typedef struct vk_smp_info                  vk_smp_info_t;
 
 typedef void (*vk_tex_bindless_retarget_fn)(void *cb_ctx, uint32_t canon_vid,
@@ -36,6 +37,7 @@ typedef uint64_t (*vk_tex_safe_retire_fn)(void *cb_ctx);
 typedef struct p_vk_images_deps {
     const bs_forge_sync_service_v1_t     *sync_svc;
     const bs_forge_resource_service_v1_t *res_svc;
+    const bs_forge_temper_service_v1_t   *temper_svc;
     const bs_forge_frame_contract_v1_t   *frame;
     p_vk_kit_buffer_t                         *mm;
     bs_anvil_t             *rg;

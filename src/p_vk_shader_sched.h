@@ -22,6 +22,7 @@ extern "C" {
 #define VK_FENCE_NONE  0xFFFFFFFFu
 
 typedef struct bs_forge_frame_contract_v1 bs_forge_frame_contract_v1_t;
+typedef struct bs_forge_temper_service_v1 bs_forge_temper_service_v1_t;
 struct bs_forge_services_v1;
 struct bs_core_cmd;
 struct bs_core_cmd_enc;
@@ -54,6 +55,7 @@ typedef struct vk_shader_meta {
 
 typedef struct p_vk_shader_sched_deps {
     const struct bs_forge_services_v1  *svc;
+    const bs_forge_temper_service_v1_t *temper_svc;
     p_vk_kit_pipe_t                    *pipes;
     const bs_forge_frame_contract_v1_t *frame;
     struct bs_core_cmd                 *core_cmd;

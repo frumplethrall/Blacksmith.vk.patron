@@ -20,7 +20,7 @@
 #include "p_vk_kit_sampler.h"
 #include "p_vk_image_layout.h"
 #include "p_vk_kit_image.h"
-
+#include "bs_forge_temper_contract.h"
 #include <stddef.h>
 
 #define VK_MAX_HOST_TEX        65536u
@@ -287,7 +287,7 @@ static uint32_t tm_alloc_phys(p_vk_images_t *tm, int tier1, uint32_t owner_vtex,
     return tm ? p_vk_kit_image_alloc(tm->phys, tier1, owner_vtex, host_frame_n, out_gen) : 0u;
 }
 static void tm_release_unused_phys(p_vk_images_t *tm, uint32_t ps) { if (tm) p_vk_kit_image_release_unused(tm->phys, ps); }
-void p_vk_images_sanitize_desc(const p_vk_images_t *tm, bs_core_texture_desc_t *at) { vk_mtl_sanitize_tex_desc(tm ? tm->deps.frame : NULL, at); }
+void p_vk_images_sanitize_desc(const p_vk_images_t *tm, bs_core_texture_desc_t *at) { vk_mtl_sanitize_tex_desc(tm ? tm->deps.frame : NULL, (tm && tm->deps.temper_svc) ? tm->deps.temper_svc->profile : NULL, at); }
 
 static void tm_emit_create(p_vk_images_t *tm, const vk_host_tex_t *ht, uint32_t nib_recreate_code) {
     if (!tm || !ht || !p_vk_images_phys_valid(ht->phys_slot)) return;

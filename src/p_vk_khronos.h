@@ -3,7 +3,7 @@
  * Layer-1 opaque borrowed Khronos Vulkan 1.4 dispatch bridge inside patron_vk.
  *
  * Bridges peer Patrons (e.g., patron_dxvk) and native hosts onto this exact live
- * "vk.v1" instance via the engine-free libbs_vk_khronos.dylib factory without
+ * "vk.v1" instance via the engine-free blacksmith_vk_khronos.bsmith factory without
  * booting a second Shopkeep/Core/Window or breaking [F-WINE-OUT]/[F-OS].
  *
  * ZERO peer p_vk_*.h includes. ZERO struct bodies or mutexes in header.

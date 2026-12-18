@@ -16,6 +16,7 @@ typedef struct bs_core_pass_ext     bs_core_pass_ext_t;
 typedef struct bs_core_blit_copy    bs_core_blit_copy_t;
 typedef struct bs_core_texture_desc bs_core_texture_desc_t;
 typedef struct bs_anvil                    bs_anvil_t;
+typedef struct bs_temper_profile           bs_temper_profile_t;
 typedef struct bs_forge_frame_contract_v1  bs_forge_frame_contract_v1_t;
 typedef struct vk_create_sampler_pkt vk_create_sampler_pkt_t;
 typedef struct vk_wire_blend_att     vk_wire_blend_att_t;
@@ -119,7 +120,9 @@ void     vk_clip_signed_scissor(int32_t x, int32_t y, uint32_t w, uint32_t h,
                                 uint32_t *ox, uint32_t *oy, uint32_t *ow, uint32_t *oh);
 void     vk_normalize_viewport_y(float in_y, float in_h, float *out_y, float *out_h, uint32_t *out_is_neg);
 [[gnu::const]] int      vk_viewport_covers_extent(float vx, float vy, float vw, float vh, uint32_t ext_w, uint32_t ext_h);
-void     vk_mtl_sanitize_tex_desc(const bs_forge_frame_contract_v1_t *frame, bs_core_texture_desc_t *at);
+void     vk_mtl_sanitize_tex_desc(const bs_forge_frame_contract_v1_t *frame,
+                                  const bs_temper_profile_t *tp,
+                                  bs_core_texture_desc_t *at);
 void     vk_mtl_decode_sampler_desc(const vk_create_sampler_pkt_t *p, uint32_t *out_linear, uint32_t *out_clamp);
 [[gnu::const]] const char *vk_fe_op_name(uint32_t op_id);
 int      vk_mtl_ycbcr_fmt_info(uint32_t vk_fmt, vk_ycbcr_fmt_info_t *out);

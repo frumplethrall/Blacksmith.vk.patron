@@ -2,7 +2,7 @@
  * Blacksmith/patrons/patron_vk/kit_spirv/p_vk_kit_spirv.h
  * Vulkan Patron Private SPIR-V Kit -> Neutral Smelter Shader Ops / Apple Metal 4.0 AIR.
  *
- * Owned strictly by the Vulkan Patron (patrons/patron_vk/); NEVER shipped in libblacksmith_host.dylib
+ * Owned strictly by the Vulkan Patron (patrons/patron_vk/); NEVER shipped in blacksmith.bsmith
  * or Blacksmith's Wine/Vulkan-free SDK headers. Decodes SPIR-V, maps the Vulkan ABI (sets, bindings,
  * push constants, specialization constants, tessellation/geometry lowering) onto Smelter neutral ops.
  *

@@ -294,10 +294,12 @@ static const bs_vk_khronos_factory_v1_t *kh_ensure_factory_locked(p_vk_khronos_t
     if (kh_factory_valid(kh->injected_factory)) return kh->injected_factory;
     if (kh_factory_valid(kh->dl_factory)) return kh->dl_factory;
     static const char *const kCandPaths[] = {
-        "@rpath/libbs_vk_khronos.dylib",
-        "build/libbs_vk_khronos.dylib",
-        "libbs_vk_khronos.dylib",
-        "/Applications/Blacksmith/Blacksmith.app/Contents/Resources/runtime/bin/libbs_vk_khronos.dylib",
+        "@rpath/blacksmith_vk_khronos.bsmith",
+        "build/blacksmith_vk_khronos.bsmith",
+        "blacksmith_vk_khronos.bsmith",
+        "/Applications/Blacksmith/SDK/lib/blacksmith_vk_khronos.bsmith",
+        "/Applications/Blacksmith/Runtime/bin/blacksmith_vk_khronos.bsmith",
+        "/Applications/Blacksmith/Blacksmith.app/Contents/Resources/runtime/bin/blacksmith_vk_khronos.bsmith",
     };
     const char *env_p = bs_forge_env_path("BLACKSMITH_VK_KHRONOS_LIB");
     if (env_p) {

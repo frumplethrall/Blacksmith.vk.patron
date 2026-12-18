@@ -23,7 +23,7 @@
 #include "p_vk_disk_cache.h"
 #include "bs_bellows_os.h"
 #include "bs_abi_vk_wire.h"
-
+#include "bs_forge_temper_contract.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -1455,9 +1455,9 @@ static int cp_ensure(p_vk_shader_sched_t *c) {
         bs_lock_unlock(&c->cp_mtx);
         return rc;
     }
-    uint32_t non_eff = 0u;
-    bs_forge_cpu_topology(&non_eff, NULL);
-    uint32_t nw = (non_eff > 1u) ? (non_eff - 1u) : 1u;
+    uint32_t non_eff = 0u, nw = 0u;
+    if (c->deps.temper_svc && c->deps.temper_svc->vt && c->deps.temper_svc->vt->recommend_workers) nw = c->deps.temper_svc->vt->recommend_workers(c->deps.temper_svc->temper, 0u);
+    else { bs_forge_cpu_topology(&non_eff, NULL); nw = (non_eff > 1u) ? (non_eff - 1u) : 1u; }
     if (nw > BS_FORGE_MAX_WORKERS) nw = BS_FORGE_MAX_WORKERS;
     uint32_t claimed = 0u;
     if (c->deps.claim_workers) {

@@ -20,6 +20,7 @@ extern "C" {
 #endif
 
 typedef struct bs_forge_resource_service_v1 bs_forge_resource_service_v1_t;
+typedef struct bs_forge_temper_service_v1   bs_forge_temper_service_v1_t;
 typedef struct bs_nibbler                   bs_nibbler_t;
 typedef struct p_vk_kit_buffer              p_vk_kit_buffer_t;
 
@@ -81,6 +82,7 @@ typedef void (*vk_mem_bda_cb_t)(void *user_ctx, uint32_t vbuf_id,
                                 bs_buf_id buf_id, uint32_t base_off);
 
 p_vk_kit_buffer_t *p_vk_kit_buffer_create(const bs_forge_resource_service_v1_t *res_svc,
+                                          const bs_forge_temper_service_v1_t *temper_svc,
                                           bs_nibbler_t *nibbler);
 void          p_vk_kit_buffer_destroy(p_vk_kit_buffer_t *mm);
 

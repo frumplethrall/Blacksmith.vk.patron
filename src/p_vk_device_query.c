@@ -10,6 +10,7 @@
 #include "bs_forge_runtime_contract.h"
 #include "bs_bellows_mem_ops.h"
 #include "bs_forge_resource_contract.h"
+#include "bs_forge_temper_contract.h"
 #include "p_vk_shader_sched.h"
 #include "p_vk_descriptors.h"
 #include "p_vk_internal.h"
@@ -51,17 +52,33 @@ static void dq_read_core_caps(const vk_device_query_t *dq, bs_core_caps_t *out) 
 typedef struct dq_cap_gate {
     uint32_t req_core_flags;  /* ALL bits required in cc->flags (0 = unconditional) */
     uint32_t req_hw_features; /* ALL bits required in cc->hw_features (0 = unconditional) */
-    uint32_t min_viewports;   /* minimum cc->hw_scope.max_viewports (0 = unconditional) */
+    uint32_t min_viewports;   /* minimum max_viewports (0 = unconditional) */
     uint8_t  req_fake_nv;     /* 1 = advertise only when fake_nv spoof is enabled */
+    uint64_t req_temper_mask; /* ALL BS_TEMPER_FEAT_BIT() required via forge.temper.v1 */
 } dq_cap_gate_t;
 
-static int dq_gate_ok(const bs_core_caps_t *cc, uint8_t fake_nv, const dq_cap_gate_t *g) {
+static int dq_temper_has_mask(const bs_forge_temper_service_v1_t *ts, uint64_t mask) {
+    if (mask == 0ull || !ts || !ts->vt || !ts->vt->has_feature) return 1;
+    while (mask != 0ull) {
+        uint32_t bit = (uint32_t)__builtin_ctzll(mask);
+        if (!ts->vt->has_feature(ts->temper, (bs_temper_feature_t)bit)) return 0;
+        mask &= (mask - 1ull);
+    }
+    return 1;
+}
+
+static int dq_gate_ok(const vk_device_query_t *dq, const bs_core_caps_t *cc, const dq_cap_gate_t *g) {
     if (!g) return 1;
+    const uint8_t fake_nv = dq ? dq->d.fake_nv : 0u;
+    const bs_forge_temper_service_v1_t *ts = dq ? dq->d.temper_svc : NULL;
+    const bs_temper_profile_t *tp = ts ? ts->profile : NULL;
     if (g->req_fake_nv && !fake_nv) return 0;
+    if (!dq_temper_has_mask(ts, g->req_temper_mask)) return 0;
     if (!cc) return (g->req_core_flags == 0u && g->req_hw_features == 0u && g->min_viewports == 0u) ? 1 : 0;
     if ((cc->flags & g->req_core_flags) != g->req_core_flags) return 0;
     if ((cc->hw_features & g->req_hw_features) != g->req_hw_features) return 0;
-    if (g->min_viewports > 0u && cc->hw_scope.max_viewports < g->min_viewports) return 0;
+    uint32_t vps = (tp && tp->max_viewports) ? tp->max_viewports : cc->hw_scope.max_viewports;
+    if (g->min_viewports > 0u && vps < g->min_viewports) return 0;
     return 1;
 }
 
@@ -91,29 +108,50 @@ typedef struct dq_effective_limits {
     uint64_t uma_ws;
 } dq_effective_limits_t;
 
-static void dq_compute_hw_limits(const bs_core_caps_t *cc, uint64_t uma_total_bytes,
+static void dq_compute_hw_limits(const vk_device_query_t *dq, const bs_core_caps_t *cc,
                                  dq_effective_limits_t *out) {
     const bs_core_hw_scope_t *hs = cc ? &cc->hw_scope : NULL;
+    const bs_forge_temper_service_v1_t *ts = dq ? dq->d.temper_svc : NULL;
+    const bs_temper_profile_t *tp = ts ? ts->profile : NULL;
+    const uint64_t uma_total_bytes = (tp && tp->phys_mem_bytes)
+                                         ? tp->phys_mem_bytes
+                                         : (dq ? dq->d.uma_total_bytes : 0ull);
     const uint64_t kMaxBdaBuf = 4ull * 1024ull * 1024ull * 1024ull;
-    out->dim2d          = (hs && hs->max_tex_dim_2d)       ? hs->max_tex_dim_2d       : 16384u;
-    out->dim3d          = (hs && hs->max_tex_dim_3d)       ? hs->max_tex_dim_3d       : 2048u;
-    out->layers         = (hs && hs->max_tex_array_layers) ? hs->max_tex_array_layers : 2048u;
+    uint32_t d2   = (tp && tp->max_tex_dim_2d)       ? tp->max_tex_dim_2d       : (hs ? hs->max_tex_dim_2d       : 0u);
+    uint32_t d3   = (tp && tp->max_tex_dim_3d)       ? tp->max_tex_dim_3d       : (hs ? hs->max_tex_dim_3d       : 0u);
+    uint32_t lay  = (tp && tp->max_tex_array_layers) ? tp->max_tex_array_layers : (hs ? hs->max_tex_array_layers : 0u);
+    uint32_t catt = (tp && tp->max_color_atts)       ? tp->max_color_atts       : (hs ? hs->max_color_atts       : 0u);
+    uint32_t vp   = (tp && tp->max_viewports)        ? tp->max_viewports        : (hs ? hs->max_viewports        : 0u);
+    uint32_t va   = (tp && tp->max_vtx_attrs)        ? tp->max_vtx_attrs        : (hs ? hs->max_vtx_attrs        : 0u);
+    uint32_t vb   = (tp && tp->max_vtx_buf_layouts)  ? tp->max_vtx_buf_layouts  : (hs ? hs->max_vtx_buf_layouts  : 0u);
+    uint32_t ubo  = (tp && tp->max_arg_buf_binds)    ? tp->max_arg_buf_binds    : (hs ? hs->max_arg_buf_binds    : 0u);
+    uint32_t tgm  = (tp && tp->max_tg_mem_bytes)     ? tp->max_tg_mem_bytes     : (hs ? hs->max_tg_mem_bytes     : 0u);
+    uint32_t wgi  = (tp && tp->max_threads_per_tg[0]) ? tp->max_threads_per_tg[0] : (hs ? hs->max_threads_per_tg[0] : 0u);
+    uint32_t wgz  = (tp && tp->max_threads_per_tg[2]) ? tp->max_threads_per_tg[2] : (hs ? hs->max_threads_per_tg[2] : 0u);
+    uint64_t rws  = (tp && tp->recommended_working_set) ? tp->recommended_working_set : (hs ? hs->recommended_working_set : 0ull);
+    out->dim2d          = d2   ? d2   : 16384u;
+    out->dim3d          = d3   ? d3   : 2048u;
+    out->layers         = lay  ? lay  : 2048u;
     out->mips2d         = dq_mip_levels(out->dim2d);
     out->mips3d         = dq_mip_levels(out->dim3d);
-    out->color_atts     = (hs && hs->max_color_atts)       ? dq_min_u32(hs->max_color_atts, BS_CORE_MAX_COLOR_ATTS) : BS_CORE_MAX_COLOR_ATTS;
-    out->viewports      = (hs && hs->max_viewports)        ? dq_min_u32(hs->max_viewports, BS_CORE_MAX_VIEWPORTS)   : BS_CORE_MAX_VIEWPORTS;
-    out->vtx_attrs      = (hs && hs->max_vtx_attrs)        ? dq_min_u32(hs->max_vtx_attrs, 16u)       : 16u;
-    out->vtx_binds      = (hs && hs->max_vtx_buf_layouts)  ? dq_min_u32(hs->max_vtx_buf_layouts, 16u) : 16u;
-    out->per_stage_ubos = (hs && hs->max_arg_buf_binds)    ? dq_min_u32(hs->max_arg_buf_binds, 31u)   : 31u;
-    out->tg_mem         = (hs && hs->max_tg_mem_bytes)     ? hs->max_tg_mem_bytes     : 32768u;
-    out->wg_inv         = (hs && hs->max_threads_per_tg[0]) ? hs->max_threads_per_tg[0] : 1024u;
-    out->wg_z           = (hs && hs->max_threads_per_tg[2]) ? dq_min_u32(hs->max_threads_per_tg[2], out->wg_inv) : 64u;
-    out->uma_ws         = (hs && hs->recommended_working_set)
-                              ? hs->recommended_working_set
-                              : (uma_total_bytes ? ((uma_total_bytes * 3ull) / 4ull)
-                                                 : (12ull * 1024ull * 1024ull * 1024ull));
-    uint64_t mb = (hs && hs->max_buffer_bytes) ? hs->max_buffer_bytes : kMaxBdaBuf;
-    if (mb > kMaxBdaBuf) mb = kMaxBdaBuf;
+    out->color_atts     = catt ? dq_min_u32(catt, BS_CORE_MAX_COLOR_ATTS) : BS_CORE_MAX_COLOR_ATTS;
+    out->viewports      = vp   ? dq_min_u32(vp, BS_CORE_MAX_VIEWPORTS)    : BS_CORE_MAX_VIEWPORTS;
+    out->vtx_attrs      = va   ? dq_min_u32(va, 16u)  : 16u;
+    out->vtx_binds      = vb   ? dq_min_u32(vb, 16u)  : 16u;
+    out->per_stage_ubos = ubo  ? dq_min_u32(ubo, 31u) : 31u;
+    out->tg_mem         = tgm  ? tgm  : 32768u;
+    out->wg_inv         = wgi  ? wgi  : 1024u;
+    out->wg_z           = wgz  ? dq_min_u32(wgz, out->wg_inv) : 64u;
+    out->uma_ws         = rws  ? rws
+                               : (uma_total_bytes ? ((uma_total_bytes * 3ull) / 4ull)
+                                                  : (12ull * 1024ull * 1024ull * 1024ull));
+    uint64_t mb = kMaxBdaBuf;
+    if (ts && ts->vt && ts->vt->clamp_buffer_bytes) {
+        uint64_t c = ts->vt->clamp_buffer_bytes(ts->temper, kMaxBdaBuf);
+        if (c > 0ull && c < mb) mb = c;
+    } else if (hs && hs->max_buffer_bytes && hs->max_buffer_bytes < mb) {
+        mb = hs->max_buffer_bytes;
+    }
     if (out->uma_ws > 0ull && mb > out->uma_ws) mb = out->uma_ws;
     out->max_buf_sz = mb;
 }
@@ -203,7 +241,7 @@ typedef struct dq_feat_entry {
 static constexpr dq_feat_entry_t kDqFeatTable[] = {
     {
         /* Unconditional Vulkan 1.0-1.4 Metal 4 baseline */
-        .gate      = { 0u, 0u, 0u, 0u },
+        .gate      = { 0u, 0u, 0u, 0u, 0ull },
         .feat_core = VK_FEAT_CORE_LARGE_POINTS | VK_FEAT_CORE_SAMPLER_ANISO | VK_FEAT_CORE_FILL_NON_SOLID |
                      VK_FEAT_CORE_FULL_DRAW_UINT32 | VK_FEAT_CORE_FRAG_STORES_ATOMICS |
                      VK_FEAT_CORE_VERT_STORES_ATOMICS | VK_FEAT_CORE_INDEPENDENT_BLEND |
@@ -246,24 +284,29 @@ static constexpr dq_feat_entry_t kDqFeatTable[] = {
                      VK_FEAT_V14_MUTABLE_DESC_TYPE,
         .feat_ext  = VK_FEAT_EXT_ROBUSTNESS2_IMG,
     },
-    { { 0u, BS_CORE_HW_FEAT_BC_COMPRESSION, 0u, 0u },  VK_FEAT_CORE_TEX_COMP_BC, 0u, 0u, 0u, 0u, 0u },
-    { { 0u, 0u, 16u, 0u },                             VK_FEAT_CORE_MULTI_VIEWPORT, 0u, 0u, 0u, 0u, 0u },
-    { { BS_CORE_CAP_MULTIVIEW, 0u, 0u, 0u },           0ull, VK_FEAT_V11_MULTIVIEW, 0u, 0u, 0u, 0u },
-    { { BS_CORE_CAP_MESH, 0u, 0u, 0u },
+    { { 0u, BS_CORE_HW_FEAT_BC_COMPRESSION, 0u, 0u, BS_TEMPER_FEAT_BIT(BS_TEMPER_FEAT_BC_COMPRESSION) },
+      VK_FEAT_CORE_TEX_COMP_BC, 0u, 0u, 0u, 0u, 0u },
+    { { 0u, 0u, 16u, 0u, 0ull },                       VK_FEAT_CORE_MULTI_VIEWPORT, 0u, 0u, 0u, 0u, 0u },
+    { { BS_CORE_CAP_MULTIVIEW, 0u, 0u, 0u, BS_TEMPER_FEAT_BIT(BS_TEMPER_FEAT_MULTIVIEW) },
+      0ull, VK_FEAT_V11_MULTIVIEW, 0u, 0u, 0u, 0u },
+    { { BS_CORE_CAP_MESH, 0u, 0u, 0u, BS_TEMPER_FEAT_BIT(BS_TEMPER_FEAT_MESH_SHADERS) },
       VK_FEAT_CORE_TESSELLATION | VK_FEAT_CORE_GEOMETRY_SHADER |
       VK_FEAT_CORE_TESS_GEOM_POINT_SIZE | VK_FEAT_CORE_SHADER_CULL_DIST | VK_FEAT_CORE_WIDE_LINES,
       0u, 0u, 0u,
       VK_FEAT_V14_MESH_SHADER | VK_FEAT_V14_TRANSFORM_FEEDBACK | VK_FEAT_V14_GEOMETRY_STREAMS, 0u },
-    { { BS_CORE_CAP_MESH | BS_CORE_CAP_MULTIVIEW, 0u, 0u, 0u },
+    { { BS_CORE_CAP_MESH | BS_CORE_CAP_MULTIVIEW, 0u, 0u, 0u,
+        BS_TEMPER_FEAT_BIT(BS_TEMPER_FEAT_MESH_SHADERS) | BS_TEMPER_FEAT_BIT(BS_TEMPER_FEAT_MULTIVIEW) },
       0ull, VK_FEAT_V11_MULTIVIEW_GS | VK_FEAT_V11_MULTIVIEW_TESS, 0u, 0u, 0u, 0u },
-    { { BS_CORE_CAP_RT, 0u, 0u, 0u },                  0ull, 0u, 0u, 0u,
+    { { BS_CORE_CAP_RT, 0u, 0u, 0u, BS_TEMPER_FEAT_BIT(BS_TEMPER_FEAT_RAYTRACING_API) },
+      0ull, 0u, 0u, 0u,
       VK_FEAT_V14_RAY_TRACING | VK_FEAT_V14_RAY_TRACING_PIPE |
       VK_FEAT_V14_RAY_TRACING_MAINT1 | VK_FEAT_V14_RAY_TRACING_POS_FETCH, 0u },
-    { { BS_CORE_CAP_METAL4, 0u, 0u, 0u },              0ull, 0u, 0u, 0u, VK_FEAT_V14_SAMPLE_LOCS, 0u },
-    { { BS_CORE_CAP_METALFX_TEMPORAL, 0u, 0u, 0u },    0ull, 0u, 0u, 0u, VK_FEAT_V14_METALFX, 0u },
-    { { BS_CORE_CAP_METALFX_FRAME_INTERP, 0u, 0u, 0u }, 0ull, 0u, 0u, 0u, VK_FEAT_V14_FRAME_INTERP, 0u },
-    { { BS_CORE_CAP_TEX_VIEW_MIN_LOD, 0u, 0u, 0u },    0ull, 0u, 0u, 0u, VK_FEAT_V14_IMAGE_VIEW_MIN_LOD, 0u },
-    { { 0u, BS_CORE_HW_FEAT_ATOMIC_FLOAT, 0u, 0u },    0ull, 0u, 0u, 0u,
+    { { BS_CORE_CAP_METAL4, 0u, 0u, 0u, 0ull },        0ull, 0u, 0u, 0u, VK_FEAT_V14_SAMPLE_LOCS, 0u },
+    { { BS_CORE_CAP_METALFX_TEMPORAL, 0u, 0u, 0u, 0ull },    0ull, 0u, 0u, 0u, VK_FEAT_V14_METALFX, 0u },
+    { { BS_CORE_CAP_METALFX_FRAME_INTERP, 0u, 0u, 0u, 0ull }, 0ull, 0u, 0u, 0u, VK_FEAT_V14_FRAME_INTERP, 0u },
+    { { BS_CORE_CAP_TEX_VIEW_MIN_LOD, 0u, 0u, 0u, 0ull },    0ull, 0u, 0u, 0u, VK_FEAT_V14_IMAGE_VIEW_MIN_LOD, 0u },
+    { { 0u, BS_CORE_HW_FEAT_ATOMIC_FLOAT, 0u, 0u, BS_TEMPER_FEAT_BIT(BS_TEMPER_FEAT_ATOMIC_FLOAT) },
+      0ull, 0u, 0u, 0u,
       VK_FEAT_V14_ATOMIC_FLOAT_F32 | VK_FEAT_V14_ATOMIC_FLOAT2_F32 | VK_FEAT_V14_ATOMIC_FLOAT2_F16, 0u },
 };
 
@@ -271,10 +314,9 @@ static void dq_fill_props_features(const vk_device_query_t *dq, const bs_core_ca
                                    vk_ans_props_pkt_t *ans) {
     uint64_t fc = 0ull;
     uint32_t f11 = 0u, f12 = 0u, f13 = 0u, f14 = 0u, fext = 0u;
-    const uint8_t fnv = dq ? dq->d.fake_nv : 0u;
     const size_t n = sizeof(kDqFeatTable) / sizeof(kDqFeatTable[0]);
     for (size_t i = 0u; i < n; i++) {
-        if (!dq_gate_ok(cc, fnv, &kDqFeatTable[i].gate)) continue;
+        if (!dq_gate_ok(dq, cc, &kDqFeatTable[i].gate)) continue;
         fc   |= kDqFeatTable[i].feat_core;
         f11  |= kDqFeatTable[i].feat_v11;
         f12  |= kDqFeatTable[i].feat_v12;
@@ -331,7 +373,7 @@ static void dq_fill_props_pkt(vk_device_query_t *dq, const vk_ask_pkt_t *ask, vk
     bs_core_caps_t cc;
     dq_read_core_caps(dq, &cc);
     dq_effective_limits_t lim;
-    dq_compute_hw_limits(&cc, dq->d.uma_total_bytes, &lim);
+    dq_compute_hw_limits(dq, &cc, &lim);
     const vk_gpu_identity_t *id     = &kDqGpuIdentities[dq->d.fake_nv ? 1u : 0u];
     ans->qid                        = ask->qid;
     ans->api_version                = (1u << 22) | (4u << 12);      /* Vulkan 1.4.0 */
@@ -354,8 +396,8 @@ static void dq_fill_props_pkt(vk_device_query_t *dq, const vk_ask_pkt_t *ask, vk
     ans->max_bound_desc_sets        = 8u;
     ans->max_compute_shared_mem     = lim.tg_mem;
     ans->max_compute_wg_invocations = lim.wg_inv;
-    ans->max_uniform_buf_range      = 65536u;
-    ans->max_storage_buf_range      = 1073741824u;
+    ans->max_uniform_buf_range      = (lim.max_buf_sz < 65536ull) ? (uint32_t)lim.max_buf_sz : 65536u;
+    ans->max_storage_buf_range      = (lim.max_buf_sz < 1073741824ull) ? (uint32_t)lim.max_buf_sz : 1073741824u;
     ans->max_sampler_anisotropy     = 16u;
     ans->min_ubo_align              = 256u;
     ans->min_ssbo_align             = 16u;
@@ -378,7 +420,8 @@ static void dq_fill_props_pkt(vk_device_query_t *dq, const vk_ask_pkt_t *ask, vk
     ans->mem_type_flags[2] = 1u | 2u | 4u | 8u; /* + HOST_CACHED */
     if (__builtin_expect(!__atomic_load_n(&dq->native_fmt_ready, __ATOMIC_ACQUIRE), 0)) {
         (void)bs_mem_zero(dq->mem, dq->native_fmt_bits, sizeof(dq->native_fmt_bits));
-        int has_bc = ((cc.hw_features & BS_CORE_HW_FEAT_BC_COMPRESSION) != 0u) ? 1 : 0;
+        int has_bc = ((cc.hw_features & BS_CORE_HW_FEAT_BC_COMPRESSION) != 0u &&
+                      dq_temper_has_mask(dq->d.temper_svc, BS_TEMPER_FEAT_BIT(BS_TEMPER_FEAT_BC_COMPRESSION))) ? 1 : 0;
         for (uint32_t f = 0u; f < 256u; f++) {
             if (f >= 131u && f <= 146u && !has_bc) continue;
             if (vk_fmt_is_native_metal_host(f)) {
@@ -393,7 +436,12 @@ static void dq_fill_props_pkt(vk_device_query_t *dq, const vk_ask_pkt_t *ask, vk
     ans->native_fmt_a8 = dq->native_fmt_a8;
     (void)bs_mem_copy(dq->mem, ans->pipeline_cache_uuid, sizeof(ans->pipeline_cache_uuid),
                       p_vk_disk_cache_uuid(), 16u);
-    snprintf(ans->device_name, sizeof(ans->device_name), "%s", id->device_name);
+    const bs_temper_profile_t *tp = dq->d.temper_svc ? dq->d.temper_svc->profile : NULL;
+    if (!dq->d.fake_nv && tp && tp->chip_name[0] != '\0') {
+        snprintf(ans->device_name, sizeof(ans->device_name), "Blacksmith %s (Metal 4)", tp->chip_name);
+    } else {
+        snprintf(ans->device_name, sizeof(ans->device_name), "%s", id->device_name);
+    }
     snprintf(ans->driver_name, sizeof(ans->driver_name), "%s", id->driver_name);
     snprintf(ans->driver_info, sizeof(ans->driver_info), "%s", id->driver_info);
 }
@@ -613,7 +661,7 @@ static int dq_ask_caps_blob(const vk_device_query_t *dq, const vk_ask_pkt_t *ask
     bs_core_caps_t cc;
     dq_read_core_caps(dq, &cc);
     dq_effective_limits_t lim;
-    dq_compute_hw_limits(&cc, dq->d.uma_total_bytes, &lim);
+    dq_compute_hw_limits(dq, &cc, &lim);
     (void)bs_mem_zero(dq->mem, blob, sizeof(*blob));
     blob->version            = 1u;
     blob->default_in_flight  = 3u;
@@ -658,7 +706,7 @@ static int dq_ask_img_fmt_props(const vk_device_query_t *dq, const vk_ask_pkt_t 
         bs_core_caps_t cc;
         dq_read_core_caps(dq, &cc);
         dq_effective_limits_t lim;
-        dq_compute_hw_limits(&cc, dq->d.uma_total_bytes, &lim);
+        dq_compute_hw_limits(dq, &cc, &lim);
         vk_ycbcr_fmt_info_t yi;
         int is_ycbcr = vk_mtl_ycbcr_fmt_info(in->format, &yi);
         uint64_t lin = 0ull, opt = 0ull, buf = 0ull;

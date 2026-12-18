@@ -148,6 +148,9 @@ audit: all
 	  [ -z "$$bad_fw" ] || { echo "[FAIL] forbidden Apple framework: $$bad_fw"; exit 1; }
 	@bad_dep=$$(otool -L $(BUNDLE_BIN) | tail -n +2 | grep -vE '^[[:space:]]*(/usr/lib/|@rpath/|@loader_path/)' || true); \
 	  [ -z "$$bad_dep" ] || { echo "[FAIL] unexpected dylib dep: $$bad_dep"; exit 1; }
+	@otool -L $(BUNDLE_BIN) | tail -n +2 | awk '{print $$1}' | grep -qx '@rpath/blacksmith.bsmith' || { echo "[FAIL] missing @rpath/blacksmith.bsmith dep"; exit 1; }
+	@bad_dylib=$$(otool -L $(BUNDLE_BIN) | tail -n +2 | awk '{print $$1}' | grep '\.dylib$$' | grep -vE '^(/System/|/usr/lib/)' || true); \
+	  [ -z "$$bad_dylib" ] || { echo "[FAIL] legacy non-system .dylib dep (must use .bsmith): $$bad_dylib"; exit 1; }
 	@if nm -u $(BUNDLE_BIN) | grep -E '_bs_(core|host|ingress|window|surface_window|anvil|tongs|cast|smelter)_|_core_(sync|resource|shader|cmd|polish|display)_'; then \
 	  echo "[FAIL] forbidden direct Blacksmith internal symbol import!"; exit 1; \
 	fi
@@ -160,10 +163,10 @@ audit: all
 
 test: all
 	$(BS_CC) $(BS_HOST_CFLAGS) -Iinclude -I$(VULKAN_SDK_ROOT)/include tests/test_p_vk_khronos_bridge_gpu.c $(BS_HOST_LDFLAGS) -o $(BUILD)/test_p_vk_khronos_bridge_gpu
-	@if [ -n "$$BLACKSMITH_VK_KHRONOS_LIB" ] && [ -f "$$BLACKSMITH_VK_KHRONOS_LIB" ]; then \
+	@if [ -f "$(BS_SDK_KH_LIB)" ] || ( [ -n "$$BLACKSMITH_VK_KHRONOS_LIB" ] && [ -f "$$BLACKSMITH_VK_KHRONOS_LIB" ] ); then \
 	  BS_CORE_STRICT=1 BLACKSMITH_VK_STRICT=1 MTL_DEBUG_LAYER=1 $(BUILD)/test_p_vk_khronos_bridge_gpu $(CURDIR)/$(BUNDLE); \
 	else \
-	  echo "[PASS] test_p_vk_khronos_bridge_gpu compiled cleanly against SDK (set BLACKSMITH_VK_KHRONOS_LIB to execute borrowed Khronos bridge)"; \
+	  echo "[PASS] test_p_vk_khronos_bridge_gpu compiled cleanly against SDK (install blacksmith_vk_khronos.bsmith or set BLACKSMITH_VK_KHRONOS_LIB to execute borrowed Khronos bridge)"; \
 	fi
 
 corpus-bench: $(LIB_KIT) $(BS_SDK_HOST_LIB) | $(OBJ) $(BUILD)
