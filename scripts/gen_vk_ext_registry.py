@@ -147,11 +147,20 @@ NON_PROMOTED_EXT_GATES: dict[str, dict[str, str | int]] = {
 
 def find_vk_xml() -> str | None:
     cands = []
+    env_xml = os.environ.get("VK_XML", "").strip()
+    if env_xml:
+        cands.append(env_xml)
+    sdk_root = os.environ.get("VULKAN_SDK_ROOT", "").strip()
+    if sdk_root:
+        cands.append(os.path.join(sdk_root, "share", "vulkan", "registry", "vk.xml"))
     home = os.path.expanduser("~")
     cands.extend(sorted(
         glob.glob(os.path.join(home, "VulkanSDK", "*", "macOS", "share", "vulkan", "registry", "vk.xml")),
         reverse=True,
     ))
+    for prefix in (os.environ.get("HOMEBREW_PREFIX", "").strip(), "/opt/homebrew", "/usr/local"):
+        if prefix:
+            cands.append(os.path.join(prefix, "share", "vulkan", "registry", "vk.xml"))
     here = os.path.dirname(os.path.abspath(__file__))
     cands.append(os.path.abspath(os.path.join(here, "..", "..", "..", "tools", "vk-gl-cts", "external", "vulkan-docs", "src", "xml", "vk.xml")))
     cands.append(os.path.abspath(os.path.join(here, "..", "..", "..", "deps", "fex-2611.1", "External", "Vulkan-Headers", "registry", "vk.xml")))

@@ -17,6 +17,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install Khronos Vulkan registry (vk.xml)
+        run: |
+          brew install vulkan-headers
+
       - name: Fetch latest Blacksmith SDK
         run: |
           mkdir -p "$RUNNER_TEMP/sdk"
