@@ -1297,6 +1297,7 @@ bool SpvLowerer::lower_into(Module &mod, const LowerOpts &opts) {
 }
 
 bool SpvLowerer::lower_embedded_body(LowerCtx &c, uint32_t fn_pos, uint32_t fn_end) {
+  scan_img_fence_flags(*this, c.has_img_read, c.has_img_sync);
   Builder &b = *c.b_ptr;
   /* Pre-map entry OpLabels to fresh blocks in host function (first label attaches to caller's current block). */
   c.label_to_bb.clear();

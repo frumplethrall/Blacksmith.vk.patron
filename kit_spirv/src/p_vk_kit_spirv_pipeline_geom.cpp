@@ -278,7 +278,7 @@ static void init_embed_stage_var(SpvLowerer &spv, LowerCtx &c, uint32_t vid, con
   Builder &b = *c.b_ptr;
   MVal &mv = c.vals[vid];
   mv.valid = true; mv.is_ptr = true; mv.spv_type = v.ptr_type_id;
-  mv.base_var = vid; mv.ptr_builtin = v.builtin;
+  mv.base_var = vid; mv.ptr_builtin = v.builtin; mv.is_coherent = v.coherent;
   if (v.sc == kScPushConstant || v.sc == kScUniform || v.sc == kScStorageBuffer) {
     mv.addrspace = (spv.is_var_ssbo(vid) || v.is_ovf_buf) ? 1u : 2u;
     auto hit = c.var_handle.find(vid);
@@ -287,6 +287,8 @@ static void init_embed_stage_var(SpvLowerer &spv, LowerCtx &c, uint32_t vid, con
       if (hty.valid() && mod.types[hty.id].kind == TypeKind::Pointer) mv.addrspace = mod.types[hty.id].bits_or_count;
     }
     mv.dyn_byte_off = mod.c_i32(0);
+    auto szit = c.var_buf_size.find(vid);
+    if (szit != c.var_buf_size.end() && szit->second.valid()) mv.buf_size_val = szit->second;
     return;
   }
   if (v.sc == kScInput && c.opts.stage == 0u && v.location >= 0) { c.in_locs.push_back(vid); return; }

@@ -1564,56 +1564,15 @@ static void pin_pipe_shaders(p_vk_shader_sched_t *c, const vk_pipe_compile_job_t
 }
 
 static void pin_comp_shader(p_vk_shader_sched_t *c, const vk_comp_compile_job_t *j, int delta) {
-    if (j->cs_mod_id > 0u && j->cs_mod_id < VK_MAX_SHADERS) {
-        if (delta > 0) {
-            __atomic_fetch_add(&c->shaders[j->cs_mod_id].pending_copy, 1u, __ATOMIC_ACQ_REL);
-        } else if (__atomic_fetch_sub(&c->shaders[j->cs_mod_id].pending_copy, 1u, __ATOMIC_ACQ_REL) == 1u) {
-            bs_waitword_wake_all(&c->shader_ww);
-        }
-    }
-}
-
-static int shader_mod_ready(const p_vk_shader_sched_t *c, uint32_t mod_id);
-
-int p_vk_shader_sched_submit_pipe_job(p_vk_shader_sched_t *c, const vk_pipe_compile_job_t *job) {
-    if (!c || !job || !c->deps.submit_async) return BS_FORGE_ERR_INVALID;
-    pin_pipe_shaders(c, job, +1);
-    pin_pipe_lib_slots(c, job, +1);
-    __atomic_fetch_add(&c->cp_inflight, 1u, __ATOMIC_ACQ_REL);
-    int rc = c->deps.submit_async(c->deps.host_ctx, c->deps.subsys_id, c->deps.job_kind_pipe,
-                                  job, (uint32_t)sizeof(*job));
-    if (rc != BS_FORGE_OK) {
-        cp_inflight_dec(c);
-        pin_pipe_lib_slots(c, job, -1);
-        pin_pipe_shaders(c, job, -1);
-    }
-    return rc;
-}
-
-int p_vk_shader_sched_submit_comp_job(p_vk_shader_sched_t *c, const vk_comp_compile_job_t *job) {
-    if (!c || !job || !c->deps.submit_async) return BS_FORGE_ERR_INVALID;
-    if (job->compile_cs && !shader_mod_ready(c, job->cs_mod_id)) {
-        p_vk_shader_sched_signal_fence(c, job->fence_slot);
-        return BS_FORGE_ERR_INVALID;
-    }
-    pin_comp_shader(c, job, +1);
-    pin_comp_lib_slot(c, job, +1);
-    __atomic_fetch_add(&c->cp_inflight, 1u, __ATOMIC_ACQ_REL);
-    int rc = c->deps.submit_async(c->deps.host_ctx, c->deps.subsys_id, c->deps.job_kind_comp,
-                                  job, (uint32_t)sizeof(*job));
-    if (rc != BS_FORGE_OK) {
-        cp_inflight_dec(c);
-        pin_comp_lib_slot(c, job, -1);
-        pin_comp_shader(c, job, -1);
-    }
-    return rc;
+    if (j->cs_mod_id == 0u || j->cs_mod_id >= VK_MAX_SHADERS) return;
+    if (delta > 0) __atomic_fetch_add(&c->shaders[j->cs_mod_id].pending_copy, 1u, __ATOMIC_ACQ_REL);
+    else if (__atomic_fetch_sub(&c->shaders[j->cs_mod_id].pending_copy, 1u, __ATOMIC_ACQ_REL) == 1u) bs_waitword_wake_all(&c->shader_ww);
 }
 
 static int shader_mod_ready(const p_vk_shader_sched_t *c, uint32_t mod_id) {
     if (!c || mod_id == 0u || mod_id >= VK_MAX_SHADERS) return 0;
     return (__atomic_load_n(&c->shaders[mod_id].ready, __ATOMIC_ACQUIRE) != 0u &&
-            c->shaders[mod_id].words != NULL &&
-            c->shaders[mod_id].word_count > 0u) ? 1 : 0;
+            c->shaders[mod_id].words != NULL && c->shaders[mod_id].word_count > 0u) ? 1 : 0;
 }
 
 static int copy_shader_words(const p_vk_shader_sched_t *c, uint32_t mod_id, uint32_t **out_buf, uint32_t *out_wc) {
@@ -1623,50 +1582,57 @@ static int copy_shader_words(const p_vk_shader_sched_t *c, uint32_t mod_id, uint
     uint32_t *buf = (uint32_t *)bs_mem_host_alloc(c->mem, (uint64_t)wc * sizeof(uint32_t), 16u);
     if (!buf) return 0;
     bs_mem_copy(c->mem, buf, (uint64_t)wc * sizeof(uint32_t), c->shaders[mod_id].words, (uint64_t)wc * sizeof(uint32_t));
-    *out_buf = buf;
-    *out_wc  = wc;
+    *out_buf = buf; *out_wc = wc;
     return 1;
+}
+
+int p_vk_shader_sched_submit_pipe_job(p_vk_shader_sched_t *c, const vk_pipe_compile_job_t *job) {
+    if (!c || !job || !c->deps.submit_async) return BS_FORGE_ERR_INVALID;
+    pin_pipe_shaders(c, job, +1); pin_pipe_lib_slots(c, job, +1);
+    __atomic_fetch_add(&c->cp_inflight, 1u, __ATOMIC_ACQ_REL);
+    int rc = c->deps.submit_async(c->deps.host_ctx, c->deps.subsys_id, c->deps.job_kind_pipe, job, (uint32_t)sizeof(*job));
+    if (rc != BS_FORGE_OK) { cp_inflight_dec(c); pin_pipe_lib_slots(c, job, -1); pin_pipe_shaders(c, job, -1); }
+    return rc;
+}
+
+int p_vk_shader_sched_submit_comp_job(p_vk_shader_sched_t *c, const vk_comp_compile_job_t *job) {
+    if (!c || !job || !c->deps.submit_async) return BS_FORGE_ERR_INVALID;
+    if (job->compile_cs && !shader_mod_ready(c, job->cs_mod_id)) {
+        p_vk_shader_sched_signal_fence(c, job->fence_slot); return BS_FORGE_ERR_INVALID;
+    }
+    pin_comp_shader(c, job, +1); pin_comp_lib_slot(c, job, +1);
+    __atomic_fetch_add(&c->cp_inflight, 1u, __ATOMIC_ACQ_REL);
+    int rc = c->deps.submit_async(c->deps.host_ctx, c->deps.subsys_id, c->deps.job_kind_comp, job, (uint32_t)sizeof(*job));
+    if (rc != BS_FORGE_OK) { cp_inflight_dec(c); pin_comp_lib_slot(c, job, -1); pin_comp_shader(c, job, -1); }
+    return rc;
 }
 
 int p_vk_shader_sched_on_async_pipe_job(p_vk_shader_sched_t *c, const vk_pipe_compile_job_t *job) {
     if (!c || !job) return BS_FORGE_ERR_INVALID;
-    int valid_req = job->is_mesh
-        ? shader_mod_ready(c, job->mesh_mod_id)
-        : shader_mod_ready(c, job->vs_mod_id);
-    if (!valid_req) {
-        pin_pipe_lib_slots(c, job, -1);
-        pin_pipe_shaders(c, job, -1);
-        p_vk_shader_sched_signal_fence(c, job->fence_slot);
-        cp_inflight_dec(c);
+    if (!(job->is_mesh ? shader_mod_ready(c, job->mesh_mod_id) : shader_mod_ready(c, job->vs_mod_id))) {
+        pin_pipe_lib_slots(c, job, -1); pin_pipe_shaders(c, job, -1);
+        p_vk_shader_sched_signal_fence(c, job->fence_slot); cp_inflight_dec(c);
         return BS_FORGE_ERR_INVALID;
     }
     vk_compile_task_t *t = (vk_compile_task_t *)bs_mem_host_calloc(c->mem, 1u, sizeof(*t));
     if (!t) {
-        pin_pipe_lib_slots(c, job, -1);
-        pin_pipe_shaders(c, job, -1);
-        p_vk_shader_sched_signal_fence(c, job->fence_slot);
-        cp_inflight_dec(c);
+        pin_pipe_lib_slots(c, job, -1); pin_pipe_shaders(c, job, -1);
+        p_vk_shader_sched_signal_fence(c, job->fence_slot); cp_inflight_dec(c);
         return BS_FORGE_ERR_NOMEM;
     }
-    t->is_comp  = 0;
+    t->is_comp = 0;
     (void)bs_mem_copy(c->mem, &t->pipe_job, sizeof(t->pipe_job), job, sizeof(*job));
-    int ok = 1;
-    if (!job->is_mesh) {
-        ok = copy_shader_words(c, job->vs_mod_id, &t->vs_words, &t->vs_wc);
-    } else {
-        ok = copy_shader_words(c, job->mesh_mod_id, &t->mesh_words, &t->mesh_wc) &&
-             copy_shader_words(c, job->task_mod_id, &t->task_words, &t->task_wc);
-    }
+    int ok = !job->is_mesh ? copy_shader_words(c, job->vs_mod_id, &t->vs_words, &t->vs_wc)
+                           : (copy_shader_words(c, job->mesh_mod_id, &t->mesh_words, &t->mesh_wc) &&
+                              copy_shader_words(c, job->task_mod_id, &t->task_words, &t->task_wc));
     if (ok) ok = copy_shader_words(c, job->fs_mod_id,  &t->fs_words,  &t->fs_wc);
     if (ok) ok = copy_shader_words(c, job->tcs_mod_id, &t->tcs_words, &t->tcs_wc);
     if (ok) ok = copy_shader_words(c, job->tes_mod_id, &t->tes_words, &t->tes_wc);
     if (ok) ok = copy_shader_words(c, job->gs_mod_id,  &t->gs_words,  &t->gs_wc);
     pin_pipe_shaders(c, job, -1);
     if (!ok) {
-        pin_pipe_lib_slots(c, job, -1);
-        compile_task_free(c->mem, t);
-        p_vk_shader_sched_signal_fence(c, job->fence_slot);
-        cp_inflight_dec(c);
+        pin_pipe_lib_slots(c, job, -1); compile_task_free(c->mem, t);
+        p_vk_shader_sched_signal_fence(c, job->fence_slot); cp_inflight_dec(c);
         return BS_FORGE_ERR_NOMEM;
     }
     t->est_words = t->vs_wc + t->tcs_wc + t->tes_wc + t->gs_wc + t->task_wc + t->mesh_wc + t->fs_wc;
@@ -1676,34 +1642,24 @@ int p_vk_shader_sched_on_async_pipe_job(p_vk_shader_sched_t *c, const vk_pipe_co
 int p_vk_shader_sched_on_async_comp_job(p_vk_shader_sched_t *c, const vk_comp_compile_job_t *job) {
     if (!c || !job) return BS_FORGE_ERR_INVALID;
     if (job->compile_cs && !shader_mod_ready(c, job->cs_mod_id)) {
-        pin_comp_lib_slot(c, job, -1);
-        pin_comp_shader(c, job, -1);
-        p_vk_shader_sched_signal_fence(c, job->fence_slot);
-        cp_inflight_dec(c);
+        pin_comp_lib_slot(c, job, -1); pin_comp_shader(c, job, -1);
+        p_vk_shader_sched_signal_fence(c, job->fence_slot); cp_inflight_dec(c);
         return BS_FORGE_ERR_INVALID;
     }
     vk_compile_task_t *t = (vk_compile_task_t *)bs_mem_host_calloc(c->mem, 1u, sizeof(*t));
     if (!t) {
-        pin_comp_lib_slot(c, job, -1);
-        pin_comp_shader(c, job, -1);
-        p_vk_shader_sched_signal_fence(c, job->fence_slot);
-        cp_inflight_dec(c);
+        pin_comp_lib_slot(c, job, -1); pin_comp_shader(c, job, -1);
+        p_vk_shader_sched_signal_fence(c, job->fence_slot); cp_inflight_dec(c);
         return BS_FORGE_ERR_NOMEM;
     }
-    t->is_comp  = 1;
+    t->is_comp = 1;
     (void)bs_mem_copy(c->mem, &t->comp_job, sizeof(t->comp_job), job, sizeof(*job));
-    int ok = 1;
-    if (job->compile_cs) {
-        ok = copy_shader_words(c, job->cs_mod_id, &t->cs_words, &t->cs_wc);
-    }
-    t->est_words = (job->cs_mod_id > 0u && job->cs_mod_id < VK_MAX_SHADERS)
-        ? c->shaders[job->cs_mod_id].word_count : t->cs_wc;
+    int ok = job->compile_cs ? copy_shader_words(c, job->cs_mod_id, &t->cs_words, &t->cs_wc) : 1;
+    t->est_words = (job->cs_mod_id > 0u && job->cs_mod_id < VK_MAX_SHADERS) ? c->shaders[job->cs_mod_id].word_count : t->cs_wc;
     pin_comp_shader(c, job, -1);
     if (!ok) {
-        pin_comp_lib_slot(c, job, -1);
-        compile_task_free(c->mem, t);
-        p_vk_shader_sched_signal_fence(c, job->fence_slot);
-        cp_inflight_dec(c);
+        pin_comp_lib_slot(c, job, -1); compile_task_free(c->mem, t);
+        p_vk_shader_sched_signal_fence(c, job->fence_slot); cp_inflight_dec(c);
         return BS_FORGE_ERR_NOMEM;
     }
     return cp_enqueue(c, t);
@@ -1711,43 +1667,27 @@ int p_vk_shader_sched_on_async_comp_job(p_vk_shader_sched_t *c, const vk_comp_co
 
 int p_vk_shader_sched_run_blit_pipe(p_vk_shader_sched_t *c, const vk_internal_pso_job_t *j) {
     if (!c || !j) return BS_FORGE_ERR_INVALID;
-    p_vk_stage_runner_env_t env = build_stage_env(c);
-    return p_vk_stage_runner_run_blit_pipe(&env, j);
+    p_vk_stage_runner_env_t env = build_stage_env(c); return p_vk_stage_runner_run_blit_pipe(&env, j);
 }
-
 int p_vk_shader_sched_run_clear_pipe(p_vk_shader_sched_t *c, const vk_internal_pso_job_t *j) {
     if (!c || !j) return BS_FORGE_ERR_INVALID;
-    p_vk_stage_runner_env_t env = build_stage_env(c);
-    return p_vk_stage_runner_run_clear_pipe(&env, j);
+    p_vk_stage_runner_env_t env = build_stage_env(c); return p_vk_stage_runner_run_clear_pipe(&env, j);
 }
-
 int p_vk_shader_sched_run_standin_pipe(p_vk_shader_sched_t *c, const vk_standin_pso_job_t *j) {
     if (!c || !j) return BS_FORGE_ERR_INVALID;
-    p_vk_stage_runner_env_t env = build_stage_env(c);
-    return p_vk_stage_runner_run_standin_pipe(&env, j);
+    p_vk_stage_runner_env_t env = build_stage_env(c); return p_vk_stage_runner_run_standin_pipe(&env, j);
 }
-
-int p_vk_shader_sched_emit_util_lib(p_vk_shader_sched_t *c, uint32_t util_kind, uint32_t lib_slot,
-                              uint32_t msl_ver, int try_air) {
+int p_vk_shader_sched_emit_util_lib(p_vk_shader_sched_t *c, uint32_t util_kind, uint32_t lib_slot, uint32_t msl_ver, int try_air) {
     if (!c) return BS_FORGE_ERR_INVALID;
-    p_vk_stage_runner_env_t env = build_stage_env(c);
-    return p_vk_stage_runner_emit_util_lib(&env, util_kind, lib_slot, msl_ver, try_air);
+    p_vk_stage_runner_env_t env = build_stage_env(c); return p_vk_stage_runner_emit_util_lib(&env, util_kind, lib_slot, msl_ver, try_air);
 }
 
 int p_vk_shader_sched_boot_util_cpso(p_vk_shader_sched_t *c, uint32_t util_kind, uint32_t lib_slot,
-                               uint32_t cpso_slot, const char *cs_entry, int try_air) {
-    if (!c || !cs_entry || !c->deps.pipes) {
-        return BS_FORGE_ERR_INVALID;
-    }
-    if (util_kind != 0u) {
-        (void)p_vk_shader_sched_emit_util_lib(c, util_kind, lib_slot, 24u, try_air);
-    }
-    bs_core_compute_pso_desc_t cpso;
-    bs_mem_zero(c->mem, &cpso, sizeof(cpso));
-    cpso.slot     = cpso_slot;
-    cpso.gen      = 1u;
-    cpso.lib_slot = lib_slot;
-    cpso.lib_gen  = 1u;
+                                     uint32_t cpso_slot, const char *cs_entry, int try_air) {
+    if (!c || !cs_entry || !c->deps.pipes) return BS_FORGE_ERR_INVALID;
+    if (util_kind != 0u) (void)p_vk_shader_sched_emit_util_lib(c, util_kind, lib_slot, 24u, try_air);
+    bs_core_compute_pso_desc_t cpso = {0};
+    cpso.slot = cpso_slot; cpso.gen = 1u; cpso.lib_slot = lib_slot; cpso.lib_gen = 1u;
     snprintf(cpso.cs_entry, sizeof(cpso.cs_entry), "%s", cs_entry);
     int rc = p_vk_kit_pipe_submit_cpso(c->deps.pipes, &cpso, NULL, 0u);
     if (rc == BS_FORGE_OK && cpso_slot >= P_VK_SLOT_CPSO_INT_BASE && cpso_slot <= P_VK_SLOT_CPSO_INT_MAX) {
@@ -1757,44 +1697,91 @@ int p_vk_shader_sched_boot_util_cpso(p_vk_shader_sched_t *c, uint32_t util_kind,
     return rc;
 }
 
-int p_vk_shader_sched_run_rt_stage(p_vk_shader_sched_t *c, const vk_rt_stage_compile_req_t *req,
-                                 uint32_t *out_lib_slot, uint32_t *out_lib_gen) {
-    if (!c || !req || !out_lib_slot || !out_lib_gen ||
-        req->stage < BS_SMELTER_STAGE_RGEN || req->stage > BS_SMELTER_STAGE_RCALL) {
-        return BS_FORGE_ERR_INVALID;
-    }
-    uint32_t *words = NULL;
-    uint32_t  wc    = 0u;
-    if (!copy_shader_words(c, req->mod_id, &words, &wc) || !words || wc == 0u) {
+int p_vk_shader_sched_scan_rt_stage(p_vk_shader_sched_t *c, uint32_t mod_id, uint32_t stage,
+                                    const char *entry_name, p_vk_kit_spirv_rt_stage_info_t *out) {
+    if (!c || !out) return 0;
+    uint32_t *words = NULL, wc = 0u;
+    if (!copy_shader_words(c, mod_id, &words, &wc) || !words || wc == 0u) {
         bs_mem_host_free(c->mem, words);
-        return BS_FORGE_ERR_INVALID;
+        return p_vk_kit_spirv_scan_rt_stage(NULL, 0u, stage, entry_name, out);
+    }
+    int ok = p_vk_kit_spirv_scan_rt_stage(words, wc, stage, entry_name, out);
+    bs_mem_host_free(c->mem, words);
+    return ok;
+}
+
+static void ss_bump_lib_gen_on_fail(p_vk_shader_sched_t *c, uint32_t lib_slot) {
+    ss_lib_page_t *pg = ss_get_lib_page(c, lib_slot);
+    if (pg) __atomic_fetch_add(&pg->gen[lib_slot & SS_PAGE_MASK], 1u, __ATOMIC_RELEASE);
+}
+
+int p_vk_shader_sched_run_rt_stage(p_vk_shader_sched_t *c, const vk_rt_stage_compile_req_t *req,
+                                   uint32_t *out_lib_slot, uint32_t *out_lib_gen) {
+    if (!c || !req || !out_lib_slot || !out_lib_gen ||
+        req->stage < BS_SMELTER_STAGE_RGEN || req->stage > BS_SMELTER_STAGE_RCALL) return BS_FORGE_ERR_INVALID;
+    uint32_t *words = NULL, wc = 0u;
+    if (!copy_shader_words(c, req->mod_id, &words, &wc) || !words || wc == 0u) {
+        bs_mem_host_free(c->mem, words); return BS_FORGE_ERR_INVALID;
     }
     uint64_t klo = BS_HASH_FNV64_SEED, khi = 0x5254535447455631ull;
     bs_hash128_u64(&klo, &khi, req->stage);
     bs_hash128_u64(&klo, &khi, p_vk_stage_runner_spv_hash_words(words, wc));
     bs_hash128_u64(&klo, &khi, ((uint64_t)req->argbuf_set_mask << 32) | req->robust_flags);
+    bs_hash128_u64(&klo, &khi, ((uint64_t)req->rt_ctx_need_mask << 32) | req->rt_pipe_hints);
     if (req->entry_name[0] != '\0') bs_hash128_bytes(&klo, &khi, req->entry_name, strlen(req->entry_name) + 1u);
-    if (req->spec_count > 0u) {
-        uint32_t sc = (req->spec_count <= P_VK_BIND_MAX_SPECS) ? req->spec_count : P_VK_BIND_MAX_SPECS;
-        bs_hash128_bytes(&klo, &khi, req->specs, (uint64_t)sc * sizeof(req->specs[0]));
-    }
-    if (req->bind_map_count > 0u && req->bind_map) {
-        bs_hash128_bytes(&klo, &khi, req->bind_map, (uint64_t)req->bind_map_count * sizeof(req->bind_map[0]));
-    }
+    if (req->spec_count > 0u) bs_hash128_bytes(&klo, &khi, req->specs, (uint64_t)((req->spec_count <= P_VK_BIND_MAX_SPECS) ? req->spec_count : P_VK_BIND_MAX_SPECS) * sizeof(req->specs[0]));
+    if (req->bind_map_count > 0u && req->bind_map) bs_hash128_bytes(&klo, &khi, req->bind_map, (uint64_t)req->bind_map_count * sizeof(req->bind_map[0]));
     uint32_t lib_slot = 0u, lib_gen = 0u;
-    int hit = p_vk_shader_sched_stage_lib_lookup_or_alloc(c, klo, khi, &lib_slot, &lib_gen);
-    int rc  = BS_FORGE_OK;
-    if (!hit) {
+    int rc = BS_FORGE_OK;
+    if (!p_vk_shader_sched_stage_lib_lookup_or_alloc(c, klo, khi, &lib_slot, &lib_gen)) {
         p_vk_stage_runner_env_t env = build_stage_env(c);
         rc = p_vk_stage_runner_run_rt_stage(&env, req, words, wc, lib_slot, lib_gen);
-        if (rc != BS_FORGE_OK) {
-            ss_lib_page_t *pg = ss_get_lib_page(c, lib_slot);
-            if (pg) __atomic_fetch_add(&pg->gen[lib_slot & SS_PAGE_MASK], 1u, __ATOMIC_RELEASE);
-        }
+        if (rc != BS_FORGE_OK) ss_bump_lib_gen_on_fail(c, lib_slot);
     }
     bs_mem_host_free(c->mem, words);
     if (rc != BS_FORGE_OK) return rc;
-    *out_lib_slot = lib_slot;
-    *out_lib_gen  = lib_gen;
+    *out_lib_slot = lib_slot; *out_lib_gen = lib_gen;
+    return BS_FORGE_OK;
+}
+
+int p_vk_shader_sched_run_rt_mono(p_vk_shader_sched_t *c, const vk_rt_mono_compile_req_t *req,
+                                  uint32_t *out_lib_slot, uint32_t *out_lib_gen) {
+    if (!c || !req || !req->stages || !out_lib_slot || !out_lib_gen ||
+        req->stage_count == 0u || req->stage_count > P_VK_KIT_SPIRV_MAX_RT_MONO_STAGES) return BS_FORGE_ERR_INVALID;
+    uint32_t *words_arr[P_VK_KIT_SPIRV_MAX_RT_MONO_STAGES] = {0};
+    p_vk_kit_spirv_rt_mono_stage_t *stages = (p_vk_kit_spirv_rt_mono_stage_t *)bs_mem_host_calloc(c->mem, req->stage_count, sizeof(*stages));
+    if (!stages) return BS_FORGE_ERR_NOMEM;
+    uint64_t klo = BS_HASH_FNV64_SEED, khi = 0x52544D4F4E4F5631ull;
+    bs_hash128_u64(&klo, &khi, ((uint64_t)req->stage_count << 32) | req->argbuf_set_mask);
+    bs_hash128_u64(&klo, &khi, ((uint64_t)req->rt_ctx_need_mask << 32) | req->rt_pipe_hints);
+    if (req->bind_map_count > 0u && req->bind_map) bs_hash128_bytes(&klo, &khi, req->bind_map, (uint64_t)req->bind_map_count * sizeof(req->bind_map[0]));
+    int rc = BS_FORGE_OK;
+    for (uint32_t i = 0u; i < req->stage_count; i++) {
+        const vk_rt_stage_compile_req_t *sr = &req->stages[i];
+        uint32_t wc = 0u;
+        if (!copy_shader_words(c, sr->mod_id, &words_arr[i], &wc) || !words_arr[i] || wc == 0u) { rc = BS_FORGE_ERR_INVALID; break; }
+        stages[i].words = words_arr[i]; stages[i].word_count = wc; stages[i].stage = sr->stage; stages[i].robust_flags = sr->robust_flags;
+        stages[i].spec_count = (sr->spec_count <= P_VK_BIND_MAX_SPECS) ? sr->spec_count : P_VK_BIND_MAX_SPECS;
+        stages[i].spv_entry_name = (sr->entry_name[0] != '\0') ? sr->entry_name : NULL;
+        if (stages[i].spec_count > 0u) {
+            (void)bs_mem_copy(c->mem, stages[i].specs, sizeof(stages[i].specs), sr->specs, (uint64_t)stages[i].spec_count * sizeof(stages[i].specs[0]));
+            bs_hash128_bytes(&klo, &khi, stages[i].specs, (uint64_t)stages[i].spec_count * sizeof(stages[i].specs[0]));
+        }
+        bs_hash128_u64(&klo, &khi, ((uint64_t)sr->stage << 32) | sr->robust_flags);
+        bs_hash128_u64(&klo, &khi, p_vk_stage_runner_spv_hash_words(words_arr[i], wc));
+        if (sr->entry_name[0] != '\0') bs_hash128_bytes(&klo, &khi, sr->entry_name, strlen(sr->entry_name) + 1u);
+    }
+    uint32_t lib_slot = 0u, lib_gen = 0u;
+    if (rc == BS_FORGE_OK && !p_vk_shader_sched_stage_lib_lookup_or_alloc(c, klo, khi, &lib_slot, &lib_gen)) {
+        p_vk_kit_spirv_rt_mono_req_t mreq = { req->stage_count, stages, req->argbuf_set_mask, req->bind_map_count,
+                                              req->bind_map, req->rt_ctx_need_mask, req->rt_pipe_hints, "rt_mono_vk" };
+        p_vk_stage_runner_env_t env = build_stage_env(c);
+        rc = p_vk_stage_runner_run_rt_mono(&env, &mreq, lib_slot, lib_gen);
+        if (rc != BS_FORGE_OK) ss_bump_lib_gen_on_fail(c, lib_slot);
+    }
+    for (uint32_t i = 0u; i < req->stage_count; i++) bs_mem_host_free(c->mem, words_arr[i]);
+    bs_mem_host_free(c->mem, stages);
+    if (rc != BS_FORGE_OK) return rc;
+    *out_lib_slot = lib_slot; *out_lib_gen = lib_gen;
     return BS_FORGE_OK;
 }

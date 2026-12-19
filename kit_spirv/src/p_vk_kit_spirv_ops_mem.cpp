@@ -202,7 +202,8 @@ static ValueId alloc_one_ray_query(LowerCtx &c, ValueId &out_flg_slot) {
   out_flg_slot = b.alloca_entry(mod.ty_i32(), 4u);
   b.store(out_flg_slot, mod.c_i32(0), 4u);
   c.rq_flags_alloca[q.id] = out_flg_slot;
-  c.allocated_ray_queries.push_back(q);
+  if (c.host_entry_rqs) c.host_entry_rqs->push_back(q);
+  else c.allocated_ray_queries.push_back(q);
   return q;
 }
 

@@ -67,7 +67,10 @@ struct vk_pass_coalesce {
     struct {
         uint32_t orig_vtex, orig_phys, orig_gen;
         uint32_t st_slot, st_gen;
+        uint32_t rx, ry, rw, rh;
         uint32_t est_kb;
+        uint32_t full_kb;
+        uint8_t  has_rect;
         uint8_t  want_store;
     } att_fb[BS_CORE_MAX_COLOR_ATTS + 1u];
     uint32_t att_fb_cnt;
@@ -536,19 +539,26 @@ void vk_pass_coalesce_remap_fb_slot(const vk_pass_coalesce_t *coal,
     }
 }
 
-static void coal_emit_full_t2t(vk_pass_coalesce_t *coal,
-                               uint32_t src_slot, uint32_t src_gen,
-                               uint32_t dst_slot, uint32_t dst_gen,
-                               uint32_t est_kb) {
+static void coal_emit_fb_t2t(vk_pass_coalesce_t *coal,
+                             uint32_t src_slot, uint32_t src_gen,
+                             uint32_t dst_slot, uint32_t dst_gen,
+                             uint8_t has_rect, uint32_t rx, uint32_t ry,
+                             uint32_t rw, uint32_t rh, uint32_t est_kb) {
     struct bs_core_cmd_enc *enc = coal_enc(coal);
     if (!enc || !coal->d.rg || !coal->d.frame) return;
     uint64_t t0 = bs_nibbler_station_begin(coal->d.nibbler);
+    int use_rect = (has_rect && rw > 0u && rh > 0u) ? 1 : 0;
     bs_core_blit_copy_t cp = {
-        .copy_kind = 3u,
-        .src_slot  = src_slot,
-        .src_gen   = src_gen,
-        .dst_slot  = dst_slot,
-        .dst_gen   = dst_gen,
+        .copy_kind  = 3u,
+        .src_slot   = src_slot,
+        .src_gen    = src_gen,
+        .dst_slot   = dst_slot,
+        .dst_gen    = dst_gen,
+        .src_offset = use_rect ? ((ry << 16) | (rx & 0xFFFFu)) : 0u,
+        .dst_offset = use_rect ? ((ry << 16) | (rx & 0xFFFFu)) : 0u,
+        .width      = use_rect ? rw : 0u,
+        .height     = use_rect ? rh : 0u,
+        .reserved   = use_rect ? BS_CORE_T2T_PACK(0u, 0u, 0u, 0u) : 0u,
     };
     (void)vk_mtl_emit_blit(coal->d.frame, coal->d.rg, p_vk_images_resolve_id_cb, coal->d.tex,
                            enc, &cp, (bs_buf_id){ 0ull }, (bs_buf_id){ 0ull });
@@ -774,6 +784,10 @@ void vk_pass_coalesce_stage_fb_begin(vk_pass_coalesce_t *coal,
             *cands[i].io_pslot = coal->att_fb[ex].st_slot;
             *cands[i].io_pgen  = coal->att_fb[ex].st_gen;
             coal->att_fb[ex].want_store |= cands[i].want_store;
+            if (cands[i].is_clr) {
+                coal->att_fb[ex].has_rect = 0u;
+                coal->att_fb[ex].est_kb   = coal->att_fb[ex].full_kb;
+            }
             if (cands[i].need_load) { load_fb[ex] = 1u; any_load = 1; }
             continue;
         }
@@ -786,8 +800,10 @@ void vk_pass_coalesce_stage_fb_begin(vk_pass_coalesce_t *coal,
             continue;
         }
         uint32_t fi = coal->att_fb_cnt;
+        uint32_t excl_slots[BS_CORE_MAX_COLOR_ATTS + 1u];
+        for (uint32_t ei = 0u; ei < fi; ei++) excl_slots[ei] = coal->att_fb[ei].st_slot;
         uint32_t st_slot = 0u, st_gen = 0u;
-        if (!p_vk_images_ensure_fb_stage(coal->d.tex, fi, ti.width, ti.height, ti.mip_levels, layers,
+        if (!p_vk_images_ensure_fb_stage(coal->d.tex, excl_slots, fi, ti.width, ti.height, ti.mip_levels, layers,
                                          ti.pixel_format, ti.sample_count, tex_type,
                                          coal_frame_n(coal), &st_slot, &st_gen)) {
             continue;
@@ -800,8 +816,35 @@ void vk_pass_coalesce_stage_fb_begin(vk_pass_coalesce_t *coal,
         coal->att_fb[fi].st_slot   = st_slot;
         coal->att_fb[fi].st_gen    = st_gen;
         uint32_t bpp = coal->d.frame->fmt_bpp ? coal->d.frame->fmt_bpp(ti.pixel_format) : 4u;
-        uint64_t bytes = (uint64_t)ti.width * (uint64_t)ti.height * (uint64_t)(bpp ? bpp : 4u) * (uint64_t)(layers ? layers : 1u);
-        coal->att_fb[fi].est_kb    = (uint32_t)((bytes + 1023ull) >> 10);
+        uint32_t eff_bpp = bpp ? bpp : 4u;
+        uint64_t full_bytes = (uint64_t)ti.width * (uint64_t)ti.height * (uint64_t)eff_bpp *
+                              (uint64_t)(layers ? layers : 1u);
+        uint32_t full_kb = (uint32_t)((full_bytes + 1023ull) >> 10);
+        int can_rect = (psr->fb_rect_valid && psr->fb_rect_any &&
+                        !cands[i].is_clr && !psr->pass_has_clear_att &&
+                        ti.mip_levels == 1u && layers == 1u &&
+                        ti.sample_count <= 1u && c->layer_count <= 1u &&
+                        psr->fb_rect_x0 < psr->fb_rect_x1 && psr->fb_rect_y0 < psr->fb_rect_y1 &&
+                        psr->fb_rect_x1 <= ti.width && psr->fb_rect_y1 <= ti.height &&
+                        psr->fb_rect_x0 <= 0xFFFFu && psr->fb_rect_y0 <= 0xFFFFu &&
+                        ((psr->fb_rect_x1 - psr->fb_rect_x0) < ti.width ||
+                         (psr->fb_rect_y1 - psr->fb_rect_y0) < ti.height));
+        coal->att_fb[fi].full_kb = full_kb;
+        if (can_rect) {
+            uint32_t rw = psr->fb_rect_x1 - psr->fb_rect_x0;
+            uint32_t rh = psr->fb_rect_y1 - psr->fb_rect_y0;
+            uint64_t rect_bytes = (uint64_t)rw * (uint64_t)rh * (uint64_t)eff_bpp;
+            coal->att_fb[fi].has_rect = 1u;
+            coal->att_fb[fi].rx       = psr->fb_rect_x0;
+            coal->att_fb[fi].ry       = psr->fb_rect_y0;
+            coal->att_fb[fi].rw       = rw;
+            coal->att_fb[fi].rh       = rh;
+            coal->att_fb[fi].est_kb   = (uint32_t)((rect_bytes + 1023ull) >> 10);
+        } else {
+            coal->att_fb[fi].has_rect = 0u;
+            coal->att_fb[fi].rx = coal->att_fb[fi].ry = coal->att_fb[fi].rw = coal->att_fb[fi].rh = 0u;
+            coal->att_fb[fi].est_kb   = full_kb;
+        }
         coal->att_fb[fi].want_store = cands[i].want_store;
         if (cands[i].need_load || ti.mip_levels > 1u || layers > 1u) { load_fb[fi] = 1u; any_load = 1; }
         coal->att_fb_cnt++;
@@ -815,8 +858,10 @@ void vk_pass_coalesce_stage_fb_begin(vk_pass_coalesce_t *coal,
                                           BS_CORE_STAGE_BLIT_BIT);
         for (uint32_t fi = 0u; fi < coal->att_fb_cnt; fi++) {
             if (load_fb[fi]) {
-                coal_emit_full_t2t(coal, coal->att_fb[fi].orig_phys, coal->att_fb[fi].orig_gen,
-                                   coal->att_fb[fi].st_slot, coal->att_fb[fi].st_gen, coal->att_fb[fi].est_kb);
+                coal_emit_fb_t2t(coal, coal->att_fb[fi].orig_phys, coal->att_fb[fi].orig_gen,
+                                 coal->att_fb[fi].st_slot, coal->att_fb[fi].st_gen,
+                                 coal->att_fb[fi].has_rect, coal->att_fb[fi].rx, coal->att_fb[fi].ry,
+                                 coal->att_fb[fi].rw, coal->att_fb[fi].rh, coal->att_fb[fi].est_kb);
             }
         }
         coal->d.frame->emit_stage_barrier(coal->d.rg, enc, BS_CORE_STAGE_BLIT_BIT,
@@ -834,8 +879,10 @@ int vk_pass_coalesce_stage_fb_sync(vk_pass_coalesce_t *coal, uint32_t dst_core) 
                                       BS_CORE_STAGE_OBJECT_BIT | BS_CORE_STAGE_MESH_BIT,
                                       BS_CORE_STAGE_BLIT_BIT | dst_core);
     for (uint32_t i = 0u; i < coal->att_fb_cnt; i++) {
-        coal_emit_full_t2t(coal, coal->att_fb[i].st_slot, coal->att_fb[i].st_gen,
-                           coal->att_fb[i].orig_phys, coal->att_fb[i].orig_gen, coal->att_fb[i].est_kb);
+        coal_emit_fb_t2t(coal, coal->att_fb[i].st_slot, coal->att_fb[i].st_gen,
+                         coal->att_fb[i].orig_phys, coal->att_fb[i].orig_gen,
+                         coal->att_fb[i].has_rect, coal->att_fb[i].rx, coal->att_fb[i].ry,
+                         coal->att_fb[i].rw, coal->att_fb[i].rh, coal->att_fb[i].est_kb);
     }
     coal->d.frame->emit_stage_barrier(coal->d.rg, enc, BS_CORE_STAGE_BLIT_BIT, dst_core);
     return 1;
@@ -958,8 +1005,10 @@ void vk_pass_coalesce_stage_end(vk_pass_coalesce_t *coal) {
             coal->d.frame->emit_stage_barrier(coal->d.rg, enc, BS_CORE_STAGE_FRAGMENT_BIT, BS_CORE_STAGE_BLIT_BIT);
             for (uint32_t i = 0u; i < coal->att_fb_cnt; i++) {
                 if (!coal->att_fb[i].want_store) continue;
-                coal_emit_full_t2t(coal, coal->att_fb[i].st_slot, coal->att_fb[i].st_gen,
-                                   coal->att_fb[i].orig_phys, coal->att_fb[i].orig_gen, coal->att_fb[i].est_kb);
+                coal_emit_fb_t2t(coal, coal->att_fb[i].st_slot, coal->att_fb[i].st_gen,
+                                 coal->att_fb[i].orig_phys, coal->att_fb[i].orig_gen,
+                                 coal->att_fb[i].has_rect, coal->att_fb[i].rx, coal->att_fb[i].ry,
+                                 coal->att_fb[i].rw, coal->att_fb[i].rh, coal->att_fb[i].est_kb);
                 if (coal->d.hazards) {
                     vk_pass_hazards_mark_vtex_dirty(coal->d.hazards, coal->att_fb[i].orig_vtex,
                                                     coal->att_fb[i].orig_phys);

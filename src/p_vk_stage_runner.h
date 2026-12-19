@@ -174,11 +174,23 @@ typedef struct vk_rt_stage_compile_req {
     uint32_t                       spec_count;
     uint32_t                       robust_flags;
     uint32_t                       argbuf_set_mask;
+    uint32_t                       rt_ctx_need_mask; /* 0 -> P_VK_RT_CTX_NEED_ALL */
+    uint32_t                       rt_pipe_hints;    /* P_VK_RT_PIPE_HINT_* */
     uint32_t                       bind_map_count;
     const p_vk_kit_spirv_bind_entry_t *bind_map;
     p_vk_kit_spirv_spec_const_t        specs[P_VK_BIND_MAX_SPECS];
     char                           entry_name[64];
 } vk_rt_stage_compile_req_t;
+
+typedef struct vk_rt_mono_compile_req {
+    uint32_t                           stage_count;
+    const vk_rt_stage_compile_req_t   *stages;
+    uint32_t                           argbuf_set_mask;
+    uint32_t                           rt_ctx_need_mask;
+    uint32_t                           rt_pipe_hints;
+    uint32_t                           bind_map_count;
+    const p_vk_kit_spirv_bind_entry_t *bind_map;
+} vk_rt_mono_compile_req_t;
 
 typedef struct p_vk_shader_sched_cfg {
     int no_link_opt;
@@ -268,6 +280,8 @@ void p_vk_stage_runner_run_comp_pipe(const p_vk_stage_runner_env_t *env, const v
                                 const uint32_t *cs_words, uint32_t cs_wc);
 int  p_vk_stage_runner_run_rt_stage(const p_vk_stage_runner_env_t *env, const vk_rt_stage_compile_req_t *req,
                                const uint32_t *words, uint32_t wc, uint32_t lib_slot, uint32_t lib_gen);
+int  p_vk_stage_runner_run_rt_mono(const p_vk_stage_runner_env_t *env, const p_vk_kit_spirv_rt_mono_req_t *req,
+                                   uint32_t lib_slot, uint32_t lib_gen);
 
 /* Internal utility PSO compilers */
 int p_vk_stage_runner_run_blit_pipe(const p_vk_stage_runner_env_t *env, const vk_internal_pso_job_t *j);

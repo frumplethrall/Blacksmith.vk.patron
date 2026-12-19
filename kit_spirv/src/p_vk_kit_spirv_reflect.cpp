@@ -1036,4 +1036,100 @@ int p_vk_kit_spirv_spv_stage_io_mismatch(const uint32_t *vs_words, uint32_t vs_w
   return 0;
 }
 
+typedef struct spv_rt_bi_bit {
+  uint32_t builtin_id;
+  uint32_t mask_bit;
+} spv_rt_bi_bit_t;
+
+static constexpr spv_rt_bi_bit_t kSpvRtBuiltinBits[] = {
+  { forge_air::kBiPrimitiveId,                   P_VK_RT_CTX_NEED_PRIM_ID      },
+  { forge_air::kBiRayGeometryIndex,              P_VK_RT_CTX_NEED_GEOM_ID      },
+  { forge_air::kBiInstanceId,                    P_VK_RT_CTX_NEED_INST_ID      },
+  { forge_air::kBiInstanceIndex,                 P_VK_RT_CTX_NEED_INST_ID      },
+  { forge_air::kBiInstanceCustomIndex,           P_VK_RT_CTX_NEED_CUSTOM_IDX   },
+  { forge_air::kBiObjectRayOrigin,               P_VK_RT_CTX_NEED_OBJ_RAY      },
+  { forge_air::kBiObjectRayDirection,            P_VK_RT_CTX_NEED_OBJ_RAY      },
+  { forge_air::kBiObjectToWorld,                 P_VK_RT_CTX_NEED_OBJ_TO_WORLD },
+  { forge_air::kBiWorldToObject,                 P_VK_RT_CTX_NEED_WORLD_TO_OBJ },
+  { forge_air::kBiHitKind,                       P_VK_RT_CTX_NEED_HIT_KIND     },
+  { forge_air::kBiHitTriangleVertexPositionsKHR, P_VK_RT_CTX_NEED_PRIM_DATA    },
+  { forge_air::kBiRayTmax,                       P_VK_RT_CTX_NEED_RAY_TMAX     },
+  { forge_air::kBiHitTNV,                        P_VK_RT_CTX_NEED_RAY_TMAX     },
+};
+
+static uint32_t spv_rt_builtin_mask(uint32_t bi) {
+  for (size_t i = 0u; i < sizeof(kSpvRtBuiltinBits) / sizeof(kSpvRtBuiltinBits[0]); i++) {
+    if (kSpvRtBuiltinBits[i].builtin_id == bi) return kSpvRtBuiltinBits[i].mask_bit;
+  }
+  return 0u;
+}
+
+static uint32_t spv_rt_stage_exec_model(uint32_t stage) {
+  static constexpr uint32_t kModels[6] = { 5313u, 5316u, 5317u, 5315u, 5314u, 5318u };
+  return (stage >= BS_SMELTER_STAGE_RGEN && stage <= BS_SMELTER_STAGE_RCALL)
+             ? kModels[stage - BS_SMELTER_STAGE_RGEN] : 0u;
+}
+
+int p_vk_kit_spirv_scan_rt_stage(const uint32_t *words, uint32_t word_count,
+                                 uint32_t stage, const char *spv_entry_or_null,
+                                 p_vk_kit_spirv_rt_stage_info_t *out) {
+  if (!out) return 0;
+  out->ctx_need_mask = P_VK_RT_CTX_NEED_ALL;
+  out->is_noop       = 0u;
+  out->has_trace     = 1u;
+  out->pad_[0]       = 0u;
+  out->pad_[1]       = 0u;
+  uint32_t want_em = spv_rt_stage_exec_model(stage);
+  forge_air::SpvCursor cur;
+  if (!want_em || !forge_air::spv_cursor_init(&cur, words, word_count)) return 0;
+
+  uint32_t ep_fn_id = 0u, mask = 0u;
+  uint8_t  has_trace = 0u, in_ep = 0u, saw_ep_body = 0u, ep_noop = 1u;
+  forge_air::SpvInst ins;
+  while (forge_air::spv_cursor_next(&cur, &ins)) {
+    const uint32_t *iw = &words[ins.pos];
+    if (ins.op == 15u && ins.len >= 4u && iw[1] == want_em && ep_fn_id == 0u) {
+      if (!spv_entry_or_null || !spv_entry_or_null[0] || spv_str_eq_words(&iw[3], ins.len - 3u, spv_entry_or_null)) {
+        ep_fn_id = iw[2];
+      }
+      continue;
+    }
+    if (ins.op == 71u && ins.len >= 4u && iw[2] == forge_air::kDecBuiltIn) {
+      mask |= spv_rt_builtin_mask(iw[3]);
+      continue;
+    }
+    if (ins.op == 72u && ins.len >= 5u && iw[3] == forge_air::kDecBuiltIn) {
+      mask |= spv_rt_builtin_mask(iw[4]);
+      continue;
+    }
+    if (ins.op == 59u && ins.len >= 4u) {
+      if (iw[3] == forge_air::kScHitAttribute) mask |= P_VK_RT_CTX_NEED_BARY;
+      if (iw[3] == forge_air::kScShaderRecordBufferKHR) mask |= P_VK_RT_CTX_NEED_SBT_REC;
+      if (in_ep) ep_noop = 0u;
+      continue;
+    }
+    if (ins.op == 54u && ins.len >= 3u) {
+      in_ep = (ep_fn_id != 0u && iw[2] == ep_fn_id) ? 1u : 0u;
+      if (in_ep) saw_ep_body = 1u;
+      continue;
+    }
+    if (ins.op == 56u) {
+      in_ep = 0u;
+      continue;
+    }
+    if (ins.op == static_cast<uint32_t>(forge_air::SpvOp::OpTraceRayKHR) ||
+        ins.op == static_cast<uint32_t>(forge_air::SpvOp::OpExecuteCallableKHR)) {
+      has_trace = 1u;
+    }
+    if (in_ep && ins.op != 248u && ins.op != 253u && ins.op != 0u && ins.op != 8u && ins.op != 317u) {
+      ep_noop = 0u;
+    }
+  }
+  if (cur.error || !saw_ep_body) return 0;
+  out->ctx_need_mask = mask;
+  out->is_noop       = ep_noop;
+  out->has_trace     = has_trace;
+  return 1;
+}
+
 }  // extern "C"

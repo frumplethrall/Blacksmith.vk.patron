@@ -70,7 +70,8 @@ int                p_vk_kit_image_ensure_3d_stage(p_vk_kit_image_t *pool, uint32
                                                   uint32_t mtl_fmt, uint32_t samples,
                                                   uint64_t retire_serial,
                                                   uint32_t *out_slot, uint32_t *out_gen);
-int                p_vk_kit_image_ensure_fb_stage(p_vk_kit_image_t *pool, uint32_t idx,
+int                p_vk_kit_image_ensure_fb_stage(p_vk_kit_image_t *pool,
+                                                  const uint32_t *excl_slots, uint32_t excl_cnt,
                                                   uint32_t w, uint32_t h,
                                                   uint32_t mips, uint32_t layers, uint32_t mtl_fmt,
                                                   uint32_t samples, uint32_t tex_type,

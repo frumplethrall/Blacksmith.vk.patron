@@ -9,6 +9,7 @@
 #include "vk_test_harness.h"
 #include "vk_test_spv_fixtures.h"
 #include "bs_forge_frame_contract.h"
+#include "bs_forge_resource_contract.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1113,6 +1114,140 @@ static int test_t10_black_mesa_16384_occ_pool_and_multipool_gpu(vk_test_env_t *e
     return ok ? 0 : 1;
 }
 
+/* T11 (DOOM 2016 shadow-atlas compaction regression): alternating two distinct-size
+ *     self-sampled attachments (512x512 sub-rect scissor 64x64 + 128x128 full-surface) across
+ *     10 measured frames must hit the keyed fb_stage LRU cache with 0 recreations/retires/residency
+ *     commits, preserve exact inside-vs-outside scissor pixels, and copy only the 64x64 sub-rect
+ *     (32 KB vs 2048 KB full surface per bounce). */
+static int test_t11_doom_fb_stage_lru_and_subrect_gpu(vk_test_env_t *e) {
+    const uint32_t WA = 512u, HA = 512u;
+    const uint32_t WB = 128u, HB = 128u;
+    const uint32_t RX = 192u, RY = 128u, RW = 64u, RH = 64u;
+    const uint32_t TEX_A = 130u, TEX_B = 131u;
+    const uint32_t DS_A  = 22u,  DS_B  = 23u;
+
+    vk_test_create_img(e, TEX_A, WA, HA, FB_FMT_RGBA16F, FB_RT_USAGE);
+    vk_test_create_img(e, TEX_B, WB, HB, FB_FMT_RGBA16F, FB_RT_USAGE);
+    vk_test_alloc_ds(e, DS_A, 1u);
+    vk_test_alloc_ds(e, DS_B, 1u);
+    vk_test_write_ds_img(e, DS_A, 0u, 0u, 1u, TEX_A, 1u);
+    vk_test_write_ds_img(e, DS_B, 0u, 0u, 1u, TEX_B, 1u);
+
+    uint8_t cbuf[2048];
+    vk_cb_t cb;
+    const float seed[4] = { 0.250f, 0.125f, 0.000f, 1.000f };
+    vk_cb_init(&cb, e->mem, cbuf, (uint32_t)sizeof(cbuf));
+    vk_cb_clear_img(&cb, TEX_A, FB_FMT_RGBA16F, WA, HA, seed);
+    vk_cb_clear_img(&cb, TEX_B, FB_FMT_RGBA16F, WB, HB, seed);
+    e->vk->exec_cmdbuf(e->vk->ctx, NULL, cb.buf, cb.len);
+    vk_test_commit_sync(e, 1u);
+
+    bs_forge_resource_contract_v1_t rvt;
+    if (bs_forge_resource_resolve_v1(&rvt) != 0 || !rvt.get_health) {
+        fprintf(stderr, "[FAIL] T11_DOOM_FB_STAGE_LRU_AND_SUBRECT_GPU: resource contract unavailable\n");
+        return 1;
+    }
+
+    bs_core_res_health_t h_warm, h_after;
+    bs_nibbler_counter_stats_t cnt_b0, cnt_k0, cnt_b1, cnt_k1;
+    bs_mem_zero(e->mem, &h_warm, sizeof(h_warm));
+    bs_mem_zero(e->mem, &h_after, sizeof(h_after));
+    bs_mem_zero(e->mem, &cnt_b0, sizeof(cnt_b0));
+    bs_mem_zero(e->mem, &cnt_k0, sizeof(cnt_k0));
+    bs_mem_zero(e->mem, &cnt_b1, sizeof(cnt_b1));
+    bs_mem_zero(e->mem, &cnt_k1, sizeof(cnt_k1));
+
+    const uint32_t warmup_frames = 2u; /* drain seed transient-demote retires (frame_n + 2) */
+    const uint32_t total_frames  = warmup_frames + 10u; /* 2 warmup + 10 measured */
+    for (uint32_t f = 0u; f < total_frames; f++) {
+        vk_cb_init(&cb, e->mem, cbuf, (uint32_t)sizeof(cbuf));
+
+        /* Pass A: 512x512 self-sample with tight 64x64 scissor (32 KB sub-rect vs 2048 KB full) */
+        vk_cb_begin_dyn_load(&cb, TEX_A, FB_FMT_RGBA16F, WA, HA);
+        vk_cb_set_vp(&cb, 0.0f, 0.0f, (float)WA, (float)HA, 0u, 0u);
+        vk_cb_set_sc(&cb, (int32_t)RX, (int32_t)RY, RW, RH);
+        vk_cb_bind_pipe(&cb, 3u, 0u); /* kFbFsAddConstSpv: +(0.250, 0.125, 0, 0) */
+        vk_cb_bind_ds(&cb, 0u, DS_A, 1u, 0u);
+        vk_cb_draw(&cb, 3u, 1u);
+        vk_cb_end_rp(&cb);
+
+        /* Pass B: 128x128 full-surface self-sample (128 KB) — alternates staging signature */
+        vk_cb_begin_dyn_load(&cb, TEX_B, FB_FMT_RGBA16F, WB, HB);
+        vk_cb_set_vp(&cb, 0.0f, 0.0f, (float)WB, (float)HB, 0u, 0u);
+        vk_cb_set_sc(&cb, 0, 0, WB, HB);
+        vk_cb_bind_pipe(&cb, 3u, 0u);
+        vk_cb_bind_ds(&cb, 0u, DS_B, 1u, 0u);
+        vk_cb_draw(&cb, 3u, 1u);
+        vk_cb_end_rp(&cb);
+
+        e->vk->exec_cmdbuf(e->vk->ctx, NULL, cb.buf, cb.len);
+        vk_test_commit_sync(e, 1u);
+
+        if (f == warmup_frames - 1u) {
+            bs_nibbler_flush(e->nib);
+            rvt.get_health(bs_core_get_res_lane(e->core), &h_warm);
+            bs_nibbler_get_counter_stats(e->nib, "subsys.vk", "fb_bounces", &cnt_b0);
+            bs_nibbler_get_counter_stats(e->nib, "subsys.vk", "fb_bounce_kb", &cnt_k0);
+        }
+    }
+
+    bs_nibbler_flush(e->nib);
+    rvt.get_health(bs_core_get_res_lane(e->core), &h_after);
+    bs_nibbler_get_counter_stats(e->nib, "subsys.vk", "fb_bounces", &cnt_b1);
+    bs_nibbler_get_counter_stats(e->nib, "subsys.vk", "fb_bounce_kb", &cnt_k1);
+
+    float px_in0[4] = {0}, px_in1[4] = {0}, px_in2[4] = {0};
+    float px_out0[4] = {0}, px_out1[4] = {0}, px_out2[4] = {0}, px_b[4] = {0};
+    int r_ok = vk_test_read_pixel_f16(e, TEX_A, WA, HA, RX, RY, px_in0) &&
+               vk_test_read_pixel_f16(e, TEX_A, WA, HA, RX + 32u, RY + 32u, px_in1) &&
+               vk_test_read_pixel_f16(e, TEX_A, WA, HA, RX + RW - 1u, RY + RH - 1u, px_in2) &&
+               vk_test_read_pixel_f16(e, TEX_A, WA, HA, RX - 1u, RY, px_out0) &&
+               vk_test_read_pixel_f16(e, TEX_A, WA, HA, RX + RW, RY + RH - 1u, px_out1) &&
+               vk_test_read_pixel_f16(e, TEX_A, WA, HA, 16u, 16u, px_out2) &&
+               vk_test_read_pixel_f16(e, TEX_B, WB, HB, 64u, 64u, px_b);
+
+    uint64_t d_inst    = h_after.assets_installed - h_warm.assets_installed;
+    uint64_t d_retire  = h_after.objects_retired - h_warm.objects_retired;
+    uint64_t d_res_com = h_after.residency_commits - h_warm.residency_commits;
+    uint32_t tex_w     = h_warm.live_by_kind[BS_CORE_SLOT_TEXTURE];
+    uint32_t tex_a     = h_after.live_by_kind[BS_CORE_SLOT_TEXTURE];
+    uint64_t d_bounces = cnt_b1.total - cnt_b0.total;
+    uint64_t d_kb      = cnt_k1.total - cnt_k0.total;
+
+    /* 10 measured frames * (2 * 32 KB for TEX_A + 2 * 128 KB for TEX_B) = 40 bounces, 3200 KB */
+    int lru_ok = (d_inst == 0ull && d_retire == 0ull && d_res_com == 0ull &&
+                  tex_a == tex_w && h_warm.retire_pending == 0u && h_after.retire_pending == 0u);
+    int bw_ok  = (d_bounces == 40ull && d_kb == 3200ull);
+    /* seed (0.250, 0.125) + 12 * (0.250, 0.125) = (3.250, 1.625) */
+    int in_ok  = fb_near(px_in0[0], 3.250f, 0.02f) && fb_near(px_in0[1], 1.625f, 0.02f) &&
+                 fb_near(px_in1[0], 3.250f, 0.02f) && fb_near(px_in1[1], 1.625f, 0.02f) &&
+                 fb_near(px_in2[0], 3.250f, 0.02f) && fb_near(px_in2[1], 1.625f, 0.02f) &&
+                 fb_near(px_b[0],   3.250f, 0.02f) && fb_near(px_b[1],   1.625f, 0.02f);
+    int out_ok = fb_near(px_out0[0], 0.250f, 0.01f) && fb_near(px_out0[1], 0.125f, 0.01f) &&
+                 fb_near(px_out1[0], 0.250f, 0.01f) && fb_near(px_out1[1], 0.125f, 0.01f) &&
+                 fb_near(px_out2[0], 0.250f, 0.01f) && fb_near(px_out2[1], 0.125f, 0.01f);
+
+    int ok = !cb.overflow && r_ok && lru_ok && bw_ok && in_ok && out_ok;
+    if (!ok) {
+        fprintf(stderr,
+                "[FAIL] T11_DOOM_FB_STAGE_LRU_AND_SUBRECT_GPU: d_inst=%llu d_retire=%llu d_res_com=%llu "
+                "live_tex=%u->%u pend=%u bounces=%llu(exp 40) kb=%llu(exp 3200) "
+                "in=(%.3f,%.3f)|(%.3f,%.3f)|(%.3f,%.3f) out=(%.3f,%.3f)|(%.3f,%.3f)|(%.3f,%.3f) b=(%.3f,%.3f)\n",
+                (unsigned long long)d_inst, (unsigned long long)d_retire, (unsigned long long)d_res_com,
+                tex_w, tex_a, h_after.retire_pending,
+                (unsigned long long)d_bounces, (unsigned long long)d_kb,
+                px_in0[0], px_in0[1], px_in1[0], px_in1[1], px_in2[0], px_in2[1],
+                px_out0[0], px_out0[1], px_out1[0], px_out1[1], px_out2[0], px_out2[1],
+                px_b[0], px_b[1]);
+    } else {
+        printf("[PASS] T11_DOOM_FB_STAGE_LRU_AND_SUBRECT_GPU: 10 alternating frames 0 allocs/retires/residency_commits, "
+               "bounces=%llu kb=%llu (vs 43520 full), inside=(%.2f,%.2f) outside=(%.3f,%.3f)\n",
+               (unsigned long long)d_bounces, (unsigned long long)d_kb,
+               px_in1[0], px_in1[1], px_out0[0], px_out0[1]);
+    }
+    return ok ? 0 : 1;
+}
+
 int main(void) {
     vk_test_env_t env;
     if (!vk_test_env_boot(&env, FB_UMA_BYTES)) {
@@ -1154,6 +1289,7 @@ int main(void) {
     fails += test_t8_secondary_cb_occ_no_coalesce_and_split_vis_gpu(&env);
     fails += test_t9_trashday_secondary_cb_liveness_store_elision_gpu(&env);
     fails += test_t10_black_mesa_16384_occ_pool_and_multipool_gpu(&env);
+    fails += test_t11_doom_fb_stage_lru_and_subrect_gpu(&env);
 
     vk_test_env_destroy(&env);
     printf("test_vk_feedback_loop_gpu: %s (fails=%d)\n", fails == 0 ? "ALL PASS" : "FAILED", fails);

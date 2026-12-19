@@ -126,6 +126,11 @@ typedef struct ps_sim_state {
     uint8_t  saw_user_draw;
     int      vp_full;
     int      sc_full;
+    int32_t  cur_sc_x;
+    int32_t  cur_sc_y;
+    uint32_t cur_sc_w;
+    uint32_t cur_sc_h;
+    uint8_t  cur_sc_valid;
 } ps_sim_state_t;
 
 /* ============================================================================
@@ -876,6 +881,8 @@ static void ps_init_scan_state(vk_pass_prescan_t *ps, const vk_pass_prescan_in_t
     out->pass_writes_depth    = (in->post_clr_mask & 6u) ? 1 : 0;
     out->pass_has_tex_hazard  = vk_pass_hazards_is_global_dirty(ps->d.hazards);
     out->saw_any_draw         = (in->post_clr_mask != 0u) ? 1 : 0;
+    out->fb_rect_valid        = (in->post_clr_mask == 0u) ? 1u : 0u;
+    out->fb_rect_any          = 0u;
 
     out->dcopy_vgpso = g->cur_vgpso_id;
     out->dcopy_ds0   = g->cur_bound_ds[0];
@@ -939,6 +946,51 @@ static void ps_init_scan_state(vk_pass_prescan_t *ps, const vk_pass_prescan_in_t
                                     vk_viewport_covers_extent(g->vps[0].x, g->vps[0].y, g->vps[0].w, g->vps[0].h, vw, vh));
     sim->sc_full = (!g->sc_set) || (g->sc_count <= 1u && g->scs[0].x == 0u && g->scs[0].y == 0u &&
                                     g->scs[0].w >= vw && g->scs[0].h >= vh);
+    if (g->sc_set && g->sc_count <= 1u) {
+        sim->cur_sc_valid = 1u;
+        sim->cur_sc_x     = (int32_t)g->scs[0].x;
+        sim->cur_sc_y     = (int32_t)g->scs[0].y;
+        sim->cur_sc_w     = g->scs[0].w;
+        sim->cur_sc_h     = g->scs[0].h;
+    } else {
+        sim->cur_sc_valid = 0u;
+        sim->cur_sc_x     = 0;
+        sim->cur_sc_y     = 0;
+        sim->cur_sc_w     = 0u;
+        sim->cur_sc_h     = 0u;
+    }
+}
+
+static void ps_union_draw_scissor(const ps_sim_state_t *sim, uint32_t vw, uint32_t vh,
+                                  vk_pass_scan_result_t *out) {
+    if (!out->fb_rect_valid) return;
+    if (!sim->cur_sc_valid || vw == 0u || vh == 0u) {
+        out->fb_rect_valid = 0u;
+        return;
+    }
+    int64_t x0 = (int64_t)sim->cur_sc_x;
+    int64_t y0 = (int64_t)sim->cur_sc_y;
+    int64_t x1 = x0 + (int64_t)sim->cur_sc_w;
+    int64_t y1 = y0 + (int64_t)sim->cur_sc_h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int64_t)vw) x1 = (int64_t)vw;
+    if (y1 > (int64_t)vh) y1 = (int64_t)vh;
+    if (x1 <= x0 || y1 <= y0) return;
+    uint32_t ux0 = (uint32_t)x0, uy0 = (uint32_t)y0;
+    uint32_t ux1 = (uint32_t)x1, uy1 = (uint32_t)y1;
+    if (!out->fb_rect_any) {
+        out->fb_rect_x0  = ux0;
+        out->fb_rect_y0  = uy0;
+        out->fb_rect_x1  = ux1;
+        out->fb_rect_y1  = uy1;
+        out->fb_rect_any = 1u;
+    } else {
+        if (ux0 < out->fb_rect_x0) out->fb_rect_x0 = ux0;
+        if (uy0 < out->fb_rect_y0) out->fb_rect_y0 = uy0;
+        if (ux1 > out->fb_rect_x1) out->fb_rect_x1 = ux1;
+        if (uy1 > out->fb_rect_y1) out->fb_rect_y1 = uy1;
+    }
 }
 
 static void ps_record_pre_bind(vk_pass_prescan_t *ps, const vk_cmd_hdr_t *sh,
@@ -997,7 +1049,7 @@ static void ps_apply_bind_pipe(const vk_pass_prescan_t *ps, const vk_cmd_bind_pi
     if (bp_cmd->is_compute) return;
     vk_gpso_info_t hg;
     if (!p_vk_gfx_pipes_get_gpso_info(ps->d.pso, bp_cmd->pso_slot, &hg)) {
-        if (in_sub_pass) { sim->dtest = 1u; sim->dwrite = 1u; sim->dbounds = 1u; }
+        if (in_sub_pass) { sim->dtest = 1u; sim->dwrite = 1u; sim->dbounds = 1u; sim->cur_sc_valid = 0u; }
         return;
     }
     sim->pso       = hg.phys_slot ? hg.phys_slot : 0xFFFFu;
@@ -1038,12 +1090,22 @@ static void ps_apply_bind_pipe(const vk_pass_prescan_t *ps, const vk_cmd_bind_pi
     if (hg.has_static_sc) {
         sim->sc_full = (hg.sc_count <= 1u && hg.scs[0].x == 0u && hg.scs[0].y == 0u &&
                         hg.scs[0].w >= vw && hg.scs[0].h >= vh);
+        if (hg.sc_count <= 1u) {
+            sim->cur_sc_valid = 1u;
+            sim->cur_sc_x     = (int32_t)hg.scs[0].x;
+            sim->cur_sc_y     = (int32_t)hg.scs[0].y;
+            sim->cur_sc_w     = hg.scs[0].w;
+            sim->cur_sc_h     = hg.scs[0].h;
+        } else {
+            sim->cur_sc_valid = 0u;
+        }
         if (in_sub_pass && in_first_pass && !out->saw_any_draw) {
             out->dcopy_sc_x = (int32_t)hg.scs[0].x; out->dcopy_sc_y = (int32_t)hg.scs[0].y;
             out->dcopy_sc_w = hg.scs[0].w; out->dcopy_sc_h = hg.scs[0].h;
         }
     } else if (hg.sc_count > 1u) {
-        sim->sc_full = 0;
+        sim->sc_full      = 0;
+        sim->cur_sc_valid = 0u;
     }
 }
 
@@ -1089,7 +1151,8 @@ static void ps_apply_viewport(const vk_cmd_viewport_t *vp_cmd, int in_first_pass
                               ps_sim_state_t *sim, vk_pass_scan_result_t *out) {
     uint32_t first = vp_cmd->first_vp & ~VK_WIRE_VP_EXACT_COUNT_BIT;
     if (first != 0u || vp_cmd->vp_count > 1u) {
-        sim->vp_full = 0;
+        sim->vp_full      = 0;
+        sim->cur_sc_valid = 0u;
         if (in_first_pass) out->dcopy_draws = 99u;
         return;
     }
@@ -1102,8 +1165,13 @@ static void ps_apply_viewport(const vk_cmd_viewport_t *vp_cmd, int in_first_pass
         out->dcopy_vp_w = vp_cmd->w; out->dcopy_vp_h = vp_cmd->h_vp;
     }
     if (vp_cmd->sc_w > 0u && vp_cmd->sc_h > 0u) {
-        sim->sc_full = (vp_cmd->sc_x == 0u && vp_cmd->sc_y == 0u &&
-                        vp_cmd->sc_w >= vw && vp_cmd->sc_h >= vh);
+        sim->sc_full      = (vp_cmd->sc_x == 0u && vp_cmd->sc_y == 0u &&
+                             vp_cmd->sc_w >= vw && vp_cmd->sc_h >= vh);
+        sim->cur_sc_valid = 1u;
+        sim->cur_sc_x     = (int32_t)vp_cmd->sc_x;
+        sim->cur_sc_y     = (int32_t)vp_cmd->sc_y;
+        sim->cur_sc_w     = vp_cmd->sc_w;
+        sim->cur_sc_h     = vp_cmd->sc_h;
         if (in_first_pass && !out->saw_any_draw) {
             out->dcopy_sc_x = (int32_t)vp_cmd->sc_x; out->dcopy_sc_y = (int32_t)vp_cmd->sc_y;
             out->dcopy_sc_w = vp_cmd->sc_w; out->dcopy_sc_h = vp_cmd->sc_h;
@@ -1116,11 +1184,17 @@ static void ps_apply_scissor(const vk_cmd_scissor_t *sc_cmd, int in_first_pass,
                              ps_sim_state_t *sim, vk_pass_scan_result_t *out) {
     uint32_t first = sc_cmd->first_sc & ~VK_WIRE_VP_EXACT_COUNT_BIT;
     if (first != 0u || sc_cmd->sc_count > 1u) {
-        sim->sc_full = 0;
+        sim->sc_full      = 0;
+        sim->cur_sc_valid = 0u;
         if (in_first_pass) out->dcopy_draws = 99u;
         return;
     }
-    sim->sc_full = (sc_cmd->x == 0 && sc_cmd->y == 0 && sc_cmd->w >= vw && sc_cmd->h_sc >= vh);
+    sim->sc_full      = (sc_cmd->x == 0 && sc_cmd->y == 0 && sc_cmd->w >= vw && sc_cmd->h_sc >= vh);
+    sim->cur_sc_valid = 1u;
+    sim->cur_sc_x     = (int32_t)sc_cmd->x;
+    sim->cur_sc_y     = (int32_t)sc_cmd->y;
+    sim->cur_sc_w     = sc_cmd->w;
+    sim->cur_sc_h     = sc_cmd->h_sc;
     if (in_first_pass && !out->saw_any_draw) {
         out->dcopy_sc_x = (int32_t)sc_cmd->x; out->dcopy_sc_y = (int32_t)sc_cmd->y;
         out->dcopy_sc_w = sc_cmd->w; out->dcopy_sc_h = sc_cmd->h_sc;
@@ -1187,6 +1261,7 @@ static void ps_apply_draw_cmd(vk_pass_prescan_t *ps, const vk_pass_prescan_in_t 
     if (in_first_pass) {
         out->saw_any_draw = 1;
         sim->saw_user_draw = 1u;
+        ps_union_draw_scissor(sim, in->vw, in->vh, out);
         out->pass_bres_mask |= (sim->line_raster_mode == 2u) ? 1u : 2u;
         if (sim->sample_locs_enable) out->pass_has_sample_locs = 1u;
         out->pass_used_set_mask = has_hg_cur
@@ -1269,6 +1344,7 @@ static void ps_mark_unknown_secondary_cb(const vk_pass_prescan_t *ps, int in_fir
     out->pass_has_side_effects  = 1;
     out->pass_uses_depth_test   = 1;
     out->pass_writes_depth      = 1;
+    out->fb_rect_valid          = 0u;
     if (in_first_pass) {
         sim->saw_user_draw        = 1u;
         out->pass_used_set_mask   = 0xFFu;
@@ -1407,6 +1483,7 @@ static void ps_ip_scissor(ps_in_pass_ctx_t *c, const vk_cmd_hdr_t *sh) {
 static void ps_ip_clear_att(ps_in_pass_ctx_t *c, const vk_cmd_hdr_t *sh) {
     const vk_cmd_clear_att_t *ca_cmd = (const vk_cmd_clear_att_t *)sh;
     c->out->pass_has_clear_att = 1;
+    c->out->fb_rect_valid      = 0u;
     if (c->in_first_pass) { c->out->saw_any_draw = 1; c->out->dcopy_draws = 99u; }
     if (ca_cmd->aspect_mask & 6u) { c->out->pass_uses_depth_test = 1; c->out->pass_writes_depth = 1; }
 }
@@ -1425,6 +1502,7 @@ static void ps_ip_draw_ind_byte_cnt(ps_in_pass_ctx_t *c, const vk_cmd_hdr_t *sh)
         c->out->saw_any_draw       = 1;
         c->sim->saw_user_draw      = 1u;
         c->out->pass_used_set_mask = 0xFFu;
+        ps_union_draw_scissor(c->sim, c->in->vw, c->in->vh, c->out);
     }
     if (c->sim->dtest || c->sim->stencil || c->sim->dbounds) c->out->pass_uses_depth_test = 1;
     if (c->sim->dwrite || c->sim->stencil) c->out->pass_writes_depth = 1;

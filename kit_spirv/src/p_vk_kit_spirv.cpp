@@ -112,6 +112,8 @@ static int kit_lower_stage_to_mod(p_vk_kit_spirv_ctx_t *ctx,
     }
     lo.logic_op_enable       = (req->stage == BS_SMELTER_STAGE_FS && req->logic_op_enable != 0u);
     lo.logic_op              = req->logic_op & 15u;
+    lo.rt_ctx_need_mask      = req->rt_ctx_need_mask;
+    lo.rt_pipe_hints         = req->rt_pipe_hints;
     lo.air_trace             = ((ctx->flags & BS_SMELTER_CTX_FLAG_TRACE_REJECTS) != 0u);
     lo.strict_verify         = ((ctx->flags & BS_SMELTER_CTX_FLAG_STRICT_VERIFY) != 0u);
     lo.opt_level             = ctx->opt_level;
@@ -513,6 +515,63 @@ int p_vk_kit_spirv_compile_gs_air(p_vk_kit_spirv_ctx_t *ctx,
         out_art->air_ver_minor     = oart.air_ver_minor;
         out_art->metal_ver_major   = oart.metal_ver_major;
         out_art->metal_ver_minor   = oart.metal_ver_minor;
+    }
+    return BS_SMELTER_OK;
+}
+
+int p_vk_kit_spirv_compile_rt_mono(p_vk_kit_spirv_ctx_t *ctx,
+                                   const p_vk_kit_spirv_rt_mono_req_t *req,
+                                   uint8_t *out_air, uint32_t out_cap,
+                                   bs_smelter_artifact_t *out_art) {
+    if (out_art) bs_mem_zero(ctx ? ctx->mem : nullptr, out_art, sizeof(*out_art));
+    if (!ctx || !req || !req->stages || req->stage_count == 0u ||
+        req->stage_count > P_VK_KIT_SPIRV_MAX_RT_MONO_STAGES || !out_air || out_cap < 256u) {
+        return kit_reject_rc(ctx, BS_SMELTER_STAGE_RGEN, 0u, "invalid_rt_mono_req",
+                             req ? req->stage_count : 0u, __LINE__, BS_SMELTER_ERR_INVALID, __func__);
+    }
+    uint32_t total_wc = 0u;
+    for (uint32_t i = 0u; i < req->stage_count; i++) total_wc += req->stages[i].word_count;
+
+    forge_air::RtMonoCompileIn ri;
+    ri.shader_vt        = ctx->shader_vt;
+    ri.stage_count      = req->stage_count;
+    ri.stages           = req->stages;
+    ri.argbuf_set_mask  = req->argbuf_set_mask;
+    ri.bind_map_count   = (req->bind_map && req->bind_map_count > 0u) ? req->bind_map_count : 0u;
+    ri.bind_map         = (ri.bind_map_count > 0u) ? req->bind_map : nullptr;
+    ri.rt_ctx_need_mask = req->rt_ctx_need_mask;
+    ri.rt_pipe_hints    = req->rt_pipe_hints;
+    ri.entry_name       = (req->entry_name && req->entry_name[0] != '\0') ? req->entry_name : "rt_mono_vk";
+    ri.opt_level        = ctx->opt_level;
+    ri.strict_verify    = ((ctx->flags & BS_SMELTER_CTX_FLAG_STRICT_VERIFY) != 0u);
+
+    bs_smelter_mod_t *smod = ctx->shader_vt->mod_create(ctx->smelter);
+    if (!smod) return BS_SMELTER_ERR_INVALID;
+    auto *mod = static_cast<bs::smelter::Module *>(ctx->shader_vt->mod_ops_ptr(smod));
+
+    forge_air::RtMonoCompileOut ro;
+    forge_air::StageFailInfo fi;
+    int rc = BS_SMELTER_OK;
+    if (!forge_air::lower_rt_mono_module(ri, *mod, ro, &fi)) {
+        kit_note_reject(ctx, BS_SMELTER_STAGE_RGEN, total_wc,
+                        fi.reason ? fi.reason : "rt_mono", fi.code, fi.line ? fi.line : __LINE__,
+                        fi.detail.empty() ? nullptr : fi.detail.c_str(), __func__);
+        rc = BS_SMELTER_ERR_REJECTED;
+    } else {
+        bs_smelter_mod_compile_opts_t copts = kit_make_compile_opts(
+            ctx, BS_SMELTER_STAGE_CS, total_wc, 64u, 0u, "rt_mono_verify_ssa", "rt_mono_verify");
+        rc = ctx->shader_vt->mod_compile(ctx->smelter, smod, &copts, out_air, out_cap, out_art);
+    }
+    ctx->shader_vt->mod_destroy(smod);
+    if (rc != BS_SMELTER_OK) return rc;
+
+    if (out_art) {
+        out_art->wg_size[0]    = 8u;
+        out_art->wg_size[1]    = 8u;
+        out_art->wg_size[2]    = 1u;
+        out_art->used_ovf      = ro.used_ovf;
+        out_art->used_bindless = ro.used_bindless;
+        out_art->used_bda      = ro.used_bda;
     }
     return BS_SMELTER_OK;
 }

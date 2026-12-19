@@ -98,6 +98,12 @@ typedef struct vk_pass_scan_result {
     uint32_t              sim_ds_override_mask;
     uint32_t              pass_used_set_mask;
     vk_hazard_read_mask_t pass_read_tex;
+    uint32_t              fb_rect_x0;
+    uint32_t              fb_rect_y0;
+    uint32_t              fb_rect_x1;
+    uint32_t              fb_rect_y1;
+    uint8_t               fb_rect_valid;
+    uint8_t               fb_rect_any;
 
     /* Opt #1 + #1b lookahead summary */
     uint32_t dcopy_draws;

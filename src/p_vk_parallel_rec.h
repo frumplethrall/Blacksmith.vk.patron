@@ -24,6 +24,7 @@ typedef struct bs_forge_shader_contract_v1 bs_forge_shader_contract_v1_t;
 typedef struct p_vk_kit_buffer             p_vk_kit_buffer_t;
 typedef struct p_vk_kit_pipe               p_vk_kit_pipe_t;
 typedef struct bs_anvil         bs_anvil_t;
+typedef struct bs_nibbler       bs_nibbler_t;
 typedef struct p_vk_images       p_vk_images_t;
 typedef struct p_vk_shader_sched      p_vk_shader_sched_t;
 typedef struct p_vk_descriptors      p_vk_descriptors_t;
@@ -44,6 +45,7 @@ typedef struct vk_parallel_rec_deps {
     p_vk_shader_sched_t          *comp;
     p_vk_descriptors_t          *desc;
     vk_cmd_exec_t          *cmd_exec;
+    bs_nibbler_t           *nibbler;
     int                     async_enabled;
 
     void               (*lock_state)(void *cb_ctx);

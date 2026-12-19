@@ -48,7 +48,9 @@ _Static_assert(BS_ANVIL_MAX_SLOTS > P_VK_SLOT_TEX_T2_MAX, "anvil must cover Tier
 #include "p_vk_cmd_exec.h"
 #include "p_vk_parallel_rec.h"
 #include "p_vk_ext_ops.h"
+#include "p_vk_rpc.h"
 #include "p_vk_khronos.h"
+#include "bs_abi_guest_rpc.h"
 
 _Static_assert(VK_WIRE_MAX_COLOR_ATTS == BS_CORE_MAX_COLOR_ATTS, "VK_WIRE_MAX_COLOR_ATTS must match BS_CORE_MAX_COLOR_ATTS");
 _Static_assert(VK_WIRE_MAX_SPECS == P_VK_BIND_MAX_SPECS, "VK_WIRE_MAX_SPECS must match P_VK_BIND_MAX_SPECS");
@@ -203,6 +205,7 @@ typedef struct vk_subsys_ctx {
     /* Optional single-frame + shader diagnostic capture (MTLF_VK_CAPTURE_FLIP / MTLF_VK_CAPTURE_DIR) */
     uint32_t           flip_seq;
     vk_diag_capture_t *diag;
+    p_vk_rpc_t        *rpc;
     p_vk_khronos_t    *khronos;
 } vk_subsys_ctx_t;
 
@@ -955,7 +958,7 @@ static int vk_init_exec_pipeline(vk_subsys_ctx_t *s) {
     s->cmd_exec = vk_cmd_exec_create(&cedeps);
     if (!s->pass_exec || !s->xfb || !s->cmd_exec) return BS_FORGE_ERR_NOMEM;
     vk_parallel_rec_deps_t prdeps = {
-        s->core_cmd, s->disp_svc, &s->frame, &s->shader_vt, s->mm, s->pipes, s->rg, s->tex, s->comp, s->desc, s->cmd_exec,
+        s->core_cmd, s->disp_svc, &s->frame, &s->shader_vt, s->mm, s->pipes, s->rg, s->tex, s->comp, s->desc, s->cmd_exec, s->nibbler,
         s->cfg.async_submit,
         vk_pr_lock_state_cb, vk_pr_unlock_state_cb, vk_desc_get_frame_n_cb,
         vk_pr_advance_frame_n_cb, vk_pr_get_rt_target_cb, vk_pr_has_primary_begun_cb,
@@ -986,21 +989,21 @@ static int vk_init(const bs_forge_services_v1_t *svc, void **out_ctx) {
     if (rc == BS_FORGE_OK) rc = vk_init_managers(s);
     if (rc == BS_FORGE_OK) rc = vk_init_exec_pipeline(s);
     if (rc == BS_FORGE_OK) {
-        p_vk_khronos_deps_t khdeps = { &s->pub_svc, s->sync_svc, s->win_svc, s->nibbler };
-        s->khronos = p_vk_khronos_create(&khdeps);
+        p_vk_rpc_deps_t rpcdeps = { &s->pub_svc, &s->frame, s->core_cmd };
+        s->rpc = p_vk_rpc_create(&rpcdeps);
+        p_vk_khronos_deps_t khdeps = { &s->pub_svc, s->rpc, s->res_svc, s->sync_svc, s->win_svc, s->nibbler };
+        s->khronos = s->rpc ? p_vk_khronos_create(&khdeps) : NULL;
         if (!s->khronos) rc = BS_FORGE_ERR_NOMEM;
     }
-    if (rc != BS_FORGE_OK) {
-        vk_shutdown(s);
-        return rc;
-    }
+    if (rc != BS_FORGE_OK) { vk_shutdown(s); return rc; }
     if (svc->size >= (uint32_t)sizeof(bs_forge_services_v1_t) && svc->register_capability) {
-        bs_cap_desc_v1_t cap = {
-            (uint32_t)sizeof(bs_cap_desc_v1_t), BS_CAP_DOMAIN_DRIVER,
-            "driver.vk", "vk.builtin.1.4", BS_CAP_VERSION(1u, 4u, 0u),
-            BS_CAP_PRIO_BUILTIN, BS_FORGE_ABI_VERSION, 0u, &s->pub_svc
+        const bs_cap_desc_v1_t caps[2] = {
+            { (uint32_t)sizeof(bs_cap_desc_v1_t), BS_CAP_DOMAIN_DRIVER, "driver.vk", "vk.builtin.1.4",
+              BS_CAP_VERSION(1u, 4u, 0u), BS_CAP_PRIO_BUILTIN, BS_FORGE_ABI_VERSION, 0u, &s->pub_svc },
+            { (uint32_t)sizeof(bs_cap_desc_v1_t), BS_CAP_DOMAIN_DRIVER, VK_RPC_CAP_NAME, "vk.rpc.1.4",
+              BS_CAP_VERSION(1u, 4u, 0u), BS_CAP_PRIO_BUILTIN, BS_GUEST_RPC_ABI_V1, 0u, (void *)(uintptr_t)p_vk_rpc_service(s->rpc) },
         };
-        (void)svc->register_capability(svc->host_ctx, svc->self_service_id, &cap);
+        for (uint32_t i = 0u; i < 2u; i++) (void)svc->register_capability(svc->host_ctx, svc->self_service_id, &caps[i]);
     }
     *out_ctx = s;
     return BS_FORGE_OK;
@@ -1095,6 +1098,7 @@ static void vk_shutdown(void *ctx) {
     if (!ctx) return;
     vk_subsys_ctx_t *s = (vk_subsys_ctx_t *)ctx;
     p_vk_khronos_destroy(s->khronos); s->khronos = NULL;
+    p_vk_rpc_destroy(s->rpc); s->rpc = NULL;
     vk_parallel_rec_destroy(s->par_rec); s->par_rec = NULL;
     p_vk_ext_ops_destroy(s->ext_ctrl);    s->ext_ctrl = NULL;
     if (s->pipes) p_vk_kit_pipe_request_stop(s->pipes);
@@ -1176,6 +1180,7 @@ static void vk_shutdown(void *ctx) {
 
 /* Forge-owned authoritative frame/sync commit (single source of truth for host_frame_n). */
 static uint64_t vk_host_commit_frame(vk_subsys_ctx_t *s, uint32_t flags, uint64_t explicit_fn) {
+    uint64_t t0_cf = bs_nibbler_station_begin(s->nibbler);
     vk_pass_exec_quiesce(s->pass_exec, VK_PASS_QUIESCE_ALL);
     vk_pass_hazards_reset_frame(s->hazards);
     vk_cmd_exec_on_end_frame(s->cmd_exec);
@@ -1228,6 +1233,8 @@ static uint64_t vk_host_commit_frame(vk_subsys_ctx_t *s, uint32_t flags, uint64_
     if (__builtin_expect(did_present && s->diag != NULL, 0)) {
         vk_diag_capture_on_present(s->diag, s->flip_seq, prev_draws, s->width, s->height, pres_slot, pres_gen);
     }
+    bs_nibbler_station_end(s->nibbler, "subsys.vk", "vk_host_commit_frame", 4000u, t0_cf,
+                           (uint32_t)fn, flags, __func__);
     return fn;
 }
 
@@ -1260,6 +1267,17 @@ static int vk_record_create_swapchain(vk_subsys_ctx_t *s, const void *body) {
     s->height       = p.height ? p.height : 600u;
     s->windowed     = p.windowed;
     s->enable_depth = p.enable_depth;
+    if (!p_vk_khronos_has_borrowed_client(s->khronos) &&
+        s->win_svc &&
+        s->win_svc->size >= (uint32_t)(offsetof(bs_forge_window_service_v1_t, set_active_patron) +
+                                       sizeof(s->win_svc->set_active_patron)) &&
+        s->win_svc->set_active_patron) {
+#ifdef P_PATRON_VERSION_STR
+        s->win_svc->set_active_patron(s->win_svc->ctx, "vk", P_PATRON_VERSION_STR);
+#else
+        s->win_svc->set_active_patron(s->win_svc->ctx, "vk", "0.2.0.0");
+#endif
+    }
     uint32_t sgen   = ++s->swap_gen;
     p.reserved      = sgen;
     s->rt_slot      = VK_INT_RT_OFFSCREEN;
@@ -1734,7 +1752,6 @@ static void vk_svc_set_uma_pool(void *ctx, const uint8_t *base, uint32_t byte_le
     if (!s || !s->mm) return;
     vk_parallel_rec_drain_async(s->par_rec);
     p_vk_kit_buffer_set_uma_pool(s->mm, base, byte_len);
-    p_vk_khronos_note_external_uma(s->khronos, base, byte_len);
 }
 static void vk_svc_flush_compiles(void *ctx) {
     vk_subsys_ctx_t *s = (vk_subsys_ctx_t *)ctx;
@@ -1790,7 +1807,12 @@ static int vk_on_event(void *ctx, uint32_t kind, const void *body, uint32_t len)
     }
     return BS_FORGE_OK;
 }
-static void *vk_query_service(void *ctx, const char *n) { return (ctx && n && strcmp(n, P_VK_SERVICE_NAME) == 0) ? &((vk_subsys_ctx_t *)ctx)->pub_svc : NULL; }
+static void *vk_query_service(void *ctx, const char *n) {
+    vk_subsys_ctx_t *s = (vk_subsys_ctx_t *)ctx;
+    if (!s || !n) return NULL;
+    return (strcmp(n, P_VK_SERVICE_NAME) == 0) ? (void *)&s->pub_svc
+         : ((strcmp(n, VK_RPC_CAP_NAME) == 0) ? (void *)(uintptr_t)p_vk_rpc_service(s->rpc) : NULL);
+}
 const bs_forge_services_contract_v1_t *p_vk_get_contract_v1(void) {
     static const bs_forge_services_contract_v1_t kVkAbi = {
         (uint32_t)sizeof(bs_forge_services_contract_v1_t), BS_FORGE_ABI_VERSION, P_VK_PATRON_ID, P_VK_SERVICE_NAME,

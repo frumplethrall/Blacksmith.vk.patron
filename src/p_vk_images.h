@@ -222,7 +222,8 @@ int       p_vk_images_ensure_resolve_tmp(p_vk_images_t *tm, uint32_t w, uint32_t
 int       p_vk_images_ensure_3d_stage(p_vk_images_t *tm, uint32_t idx, uint32_t w, uint32_t h,
                                       uint32_t layers, uint32_t mtl_fmt, uint32_t samples,
                                       uint64_t host_frame_n, uint32_t *out_slot, uint32_t *out_gen);
-int       p_vk_images_ensure_fb_stage(p_vk_images_t *tm, uint32_t idx, uint32_t w, uint32_t h,
+int       p_vk_images_ensure_fb_stage(p_vk_images_t *tm, const uint32_t *excl_slots, uint32_t excl_cnt,
+                                      uint32_t w, uint32_t h,
                                       uint32_t mips, uint32_t layers, uint32_t mtl_fmt,
                                       uint32_t samples, uint32_t tex_type, uint64_t host_frame_n,
                                       uint32_t *out_slot, uint32_t *out_gen);

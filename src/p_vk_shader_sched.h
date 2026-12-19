@@ -168,8 +168,12 @@ int p_vk_shader_sched_emit_util_lib(p_vk_shader_sched_t *c, uint32_t util_kind, 
                               uint32_t msl_ver, int try_air);
 int p_vk_shader_sched_boot_util_cpso(p_vk_shader_sched_t *c, uint32_t util_kind, uint32_t lib_slot,
                                uint32_t cpso_slot, const char *cs_entry, int try_air);
+int p_vk_shader_sched_scan_rt_stage(p_vk_shader_sched_t *c, uint32_t mod_id, uint32_t stage,
+                                    const char *entry_name, p_vk_kit_spirv_rt_stage_info_t *out);
 int p_vk_shader_sched_run_rt_stage(p_vk_shader_sched_t *c, const vk_rt_stage_compile_req_t *req,
                                  uint32_t *out_lib_slot, uint32_t *out_lib_gen);
+int p_vk_shader_sched_run_rt_mono(p_vk_shader_sched_t *c, const vk_rt_mono_compile_req_t *req,
+                                  uint32_t *out_lib_slot, uint32_t *out_lib_gen);
 
 #ifdef __cplusplus
 }

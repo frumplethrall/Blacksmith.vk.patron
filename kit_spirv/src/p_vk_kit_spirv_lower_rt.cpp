@@ -153,6 +153,16 @@ ValueId ensure_rt_ctx(LowerCtx &c) {
   return b.cast(Op::BitCast, c.rt_ctx_alloca, mod.ty_ptr(mod.ty_i8(), 0u));
 }
 
+ValueId rt_get_ctx(const LowerCtx &c) {
+  if (c.rt_ctx_val.valid()) return c.rt_ctx_val;
+  return (c.rt_ctx_param != UINT32_MAX) ? c.b_ptr->param(c.rt_ctx_param) : ValueId{};
+}
+
+ValueId rt_get_pl(const LowerCtx &c) {
+  if (c.rt_pl_val.valid()) return c.rt_pl_val;
+  return (c.rt_pl_param != UINT32_MAX) ? c.b_ptr->param(c.rt_pl_param) : ValueId{};
+}
+
 ValueId ensure_rt_trace_rq(LowerCtx &c) {
   if (!c.rt_trace_rq.valid()) {
     Module &mod = c.mod;
@@ -160,7 +170,8 @@ ValueId ensure_rt_trace_rq(LowerCtx &c) {
     FuncId afn = mod.declare_func(bs_mem::Str("air.allocate_intersection_query") + kRqSuf,
                                   mod.ty_ray_query_ptr(), {});
     c.rt_trace_rq = b.call_entry(afn, {}, false);
-    c.allocated_ray_queries.push_back(c.rt_trace_rq);
+    if (c.host_entry_rqs) c.host_entry_rqs->push_back(c.rt_trace_rq);
+    else c.allocated_ray_queries.push_back(c.rt_trace_rq);
   }
   return c.rt_trace_rq;
 }
@@ -181,6 +192,16 @@ void emit_vft_call_from_env(Module &mod, Builder &b, ValueId rt_env, ValueId vft
   ValueId fp_raw = b.call(get_fp, {vft, vft_idx}, false);
   ValueId fp = b.cast(Op::BitCast, fp_raw, mod.ty_ptr(mod.ty_func(mod.ty_void(), {i8p0, i8p0, i8p2}), 0u));
   b.indirect_call(fp, {pl_ptr, ctx_ptr, rt_env});
+}
+
+bool emit_rt_stage_dispatch(LowerCtx &c, ValueId rt_env, ValueId vft_idx,
+                            ValueId pl_ptr, ValueId ctx_ptr, uint32_t target_stage,
+                            ValueId parent_rq = {}) {
+  if (c.rt_inline_call_fn) {
+    return c.rt_inline_call_fn(c.rt_inline_call_ctx, c, target_stage, vft_idx, pl_ptr, ctx_ptr, parent_rq);
+  }
+  emit_vft_call_from_env(c.mod, *c.b_ptr, rt_env, vft_idx, pl_ptr, ctx_ptr);
+  return true;
 }
 
 struct SbtLookupResult {
@@ -264,30 +285,69 @@ DecodedRtInstIds decode_rt_inst_ids(LowerCtx &c, ValueId uid) {
   return { cust, sbt };
 }
 
-void populate_rt_ctx_query(LowerCtx &c, ValueId ctx, ValueId q, bool is_comm) {
+uint32_t rt_eff_ctx_mask(const LowerCtx &c) {
+  return (c.opts.rt_ctx_need_mask != 0u)
+             ? (c.opts.rt_ctx_need_mask & P_VK_RT_CTX_NEED_ALL)
+             : P_VK_RT_CTX_NEED_ALL;
+}
+
+void populate_rt_ctx_query(LowerCtx &c, ValueId ctx, ValueId q, bool is_comm,
+                           ValueId geom, const DecodedRtInstIds &dids) {
   Module &mod = c.mod;
   Builder &b  = *c.b_ptr;
-  ValueId prim = call_rq_0(mod, b, is_comm ? "get_committed_primitive_id" : "get_candidate_primitive_id", mod.ty_i32(), q);
-  ValueId geom = call_rq_0(mod, b, is_comm ? "get_committed_geometry_id" : "get_candidate_geometry_id", mod.ty_i32(), q);
-  ValueId inst = call_rq_0(mod, b, is_comm ? "get_committed_instance_id" : "get_candidate_instance_id", mod.ty_i32(), q);
-  ValueId uid  = call_rq_0(mod, b, is_comm ? "get_committed_user_instance_id" : "get_candidate_user_instance_id", mod.ty_i32(), q);
-  DecodedRtInstIds dids = decode_rt_inst_ids(c, uid);
-  ValueId oo   = call_rq_0(mod, b, is_comm ? "get_committed_ray_origin" : "get_candidate_ray_origin", mod.ty_f3(), q, true);
-  ValueId od   = call_rq_0(mod, b, is_comm ? "get_committed_ray_direction" : "get_candidate_ray_direction", mod.ty_f3(), q, true);
-  TypeId m4x3  = mod.ty_struct({mod.ty_f3(), mod.ty_f3(), mod.ty_f3(), mod.ty_f3()}, false);
-  ValueId otw  = call_rq_0(mod, b, is_comm ? "get_committed_object_to_world_transform" : "get_candidate_object_to_world_transform", m4x3, q);
-  ValueId wto  = call_rq_0(mod, b, is_comm ? "get_committed_world_to_object_transform" : "get_candidate_world_to_object_transform", m4x3, q);
+  const uint32_t mask = rt_eff_ctx_mask(c);
+  if (mask & P_VK_RT_CTX_NEED_PRIM_ID) {
+    ValueId prim = call_rq_0(mod, b, is_comm ? "get_committed_primitive_id" : "get_candidate_primitive_id", mod.ty_i32(), q);
+    emit_buf_store(mod, b, ctx, 0u, mod.c_i32(64), prim, 4u);
+  }
+  if (mask & P_VK_RT_CTX_NEED_GEOM_ID) {
+    emit_buf_store(mod, b, ctx, 0u, mod.c_i32(68), geom, 4u);
+  }
+  if (mask & P_VK_RT_CTX_NEED_INST_ID) {
+    ValueId inst = call_rq_0(mod, b, is_comm ? "get_committed_instance_id" : "get_candidate_instance_id", mod.ty_i32(), q);
+    emit_buf_store(mod, b, ctx, 0u, mod.c_i32(72), inst, 4u);
+  }
+  if (mask & P_VK_RT_CTX_NEED_CUSTOM_IDX) {
+    emit_buf_store(mod, b, ctx, 0u, mod.c_i32(76), dids.custom_idx, 4u);
+  }
+  if (mask & P_VK_RT_CTX_NEED_OBJ_RAY) {
+    ValueId oo = call_rq_0(mod, b, is_comm ? "get_committed_ray_origin" : "get_candidate_ray_origin", mod.ty_f3(), q, true);
+    ValueId od = call_rq_0(mod, b, is_comm ? "get_committed_ray_direction" : "get_candidate_ray_direction", mod.ty_f3(), q, true);
+    store_v3_packed(mod, b, ctx, 80, oo);
+    store_v3_packed(mod, b, ctx, 96, od);
+  }
+  if (mask & (P_VK_RT_CTX_NEED_OBJ_TO_WORLD | P_VK_RT_CTX_NEED_WORLD_TO_OBJ)) {
+    TypeId m4x3 = mod.ty_struct({mod.ty_f3(), mod.ty_f3(), mod.ty_f3(), mod.ty_f3()}, false);
+    if (mask & P_VK_RT_CTX_NEED_OBJ_TO_WORLD) {
+      ValueId otw = call_rq_0(mod, b, is_comm ? "get_committed_object_to_world_transform" : "get_candidate_object_to_world_transform", m4x3, q);
+      for (uint32_t col = 0u; col < 4u; col++) {
+        store_v3_packed(mod, b, ctx, 128 + (int32_t)(col * 16u), b.extract_val(otw, col));
+      }
+    }
+    if (mask & P_VK_RT_CTX_NEED_WORLD_TO_OBJ) {
+      ValueId wto = call_rq_0(mod, b, is_comm ? "get_committed_world_to_object_transform" : "get_candidate_world_to_object_transform", m4x3, q);
+      for (uint32_t col = 0u; col < 4u; col++) {
+        store_v3_packed(mod, b, ctx, 192 + (int32_t)(col * 16u), b.extract_val(wto, col));
+      }
+    }
+  }
+}
 
-  emit_buf_store(mod, b, ctx, 0u, mod.c_i32(64), prim, 4u);
-  emit_buf_store(mod, b, ctx, 0u, mod.c_i32(68), geom, 4u);
-  emit_buf_store(mod, b, ctx, 0u, mod.c_i32(72), inst, 4u);
-  emit_buf_store(mod, b, ctx, 0u, mod.c_i32(76), dids.custom_idx, 4u);
-  store_v3_packed(mod, b, ctx, 80, oo);
-  store_v3_packed(mod, b, ctx, 96, od);
-  emit_buf_store(mod, b, ctx, 0u, mod.c_i32(108), dids.sbt_off, 4u);
-  for (uint32_t col = 0u; col < 4u; col++) {
-    store_v3_packed(mod, b, ctx, 128 + (int32_t)(col * 16u), b.extract_val(otw, col));
-    store_v3_packed(mod, b, ctx, 192 + (int32_t)(col * 16u), b.extract_val(wto, col));
+void emit_trace_tri_hit_attrs(LowerCtx &c, ValueId q, ValueId child_ctx, bool is_comm, int32_t bary_off) {
+  Module &mod = c.mod;
+  Builder &b  = *c.b_ptr;
+  const uint32_t mask = rt_eff_ctx_mask(c);
+  if (mask & P_VK_RT_CTX_NEED_HIT_KIND) {
+    ValueId ff = call_rq_0(mod, b, is_comm ? "is_committed_triangle_front_facing" : "is_candidate_triangle_front_facing", mod.ty_i1(), q);
+    emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(28), b.select(ff, mod.c_i32(0xFE), mod.c_i32(0xFF)), 4u);
+  }
+  if (mask & P_VK_RT_CTX_NEED_BARY) {
+    ValueId bary = call_rq_0(mod, b, is_comm ? "get_committed_triangle_barycentric_coord" : "get_candidate_triangle_barycentric_coord", mod.ty_f2(), q, true);
+    emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(bary_off), bary, 8u);
+  }
+  if (mask & P_VK_RT_CTX_NEED_PRIM_DATA) {
+    ValueId pdata = call_rq_0(mod, b, is_comm ? "get_committed_primitive_data" : "get_candidate_primitive_data", mod.ty_ptr(mod.ty_i8(), 1u), q);
+    emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(344), b.cast(Op::PtrToInt, pdata, mod.ty_i64()), 8u);
   }
 }
 
@@ -331,10 +391,22 @@ ValueId emit_is_dup_shared_edge_tri(Module &mod, Builder &b, ValueId q) {
   return b.phi(mod.ty_i1(), {{mod.c_i1(false), entry_bb}, {dup, chk_bb}});
 }
 
-void emit_trace_cand_tri(LowerCtx &c, ValueId q, ValueId child_ctx, ValueId rt_env,
+bool emit_trace_cand_tri(LowerCtx &c, ValueId q, ValueId child_ctx, ValueId rt_env,
                          ValueId pl_ptr, ValueId sbt_off, ValueId sbt_str, ValueId eff_rf) {
   Module &mod = c.mod;
   Builder &b = *c.b_ptr;
+  ValueId term_first = b.icmp(ICmpPred::Ne, b.binop(Op::And, eff_rf, mod.c_i32(4)), mod.c_i32(0));
+  if ((c.opts.rt_pipe_hints & P_VK_RT_PIPE_HINT_NO_RAHIT) != 0u) {
+    call_rq_0(mod, b, "commit_triangle_intersection", mod.ty_void(), q);
+    BlockId abr_bb = b.new_block(), dn_bb = b.new_block();
+    b.cond_br(term_first, abr_bb, dn_bb);
+    b.set_block(abr_bb);
+    call_rq_0(mod, b, "abort", mod.ty_void(), q);
+    b.br(dn_bb);
+    b.set_block(dn_bb);
+    return true;
+  }
+
   BlockId go_bb = b.new_block(), dn_bb = b.new_block();
   b.cond_br(emit_is_dup_shared_edge_tri(mod, b, q), dn_bb, go_bb);
 
@@ -346,22 +418,21 @@ void emit_trace_cand_tri(LowerCtx &c, ValueId q, ValueId child_ctx, ValueId rt_e
   SbtLookupResult lk = emit_sbt_lookup(mod, b, rt_env, 128, 152, hidx, 16);
 
   BlockId run_bb = b.new_block(), acc_bb = b.new_block(), abr_bb = b.new_block();
-  ValueId term_first = b.icmp(ICmpPred::Ne, b.binop(Op::And, eff_rf, mod.c_i32(4)), mod.c_i32(0));
   b.cond_br(lk.ok, run_bb, acc_bb);
 
   b.set_block(run_bb);
-  populate_rt_ctx_query(c, child_ctx, q, false);
-  ValueId ct   = call_rq_0(mod, b, "get_candidate_triangle_distance", mod.ty_float(), q, true);
-  ValueId bary  = call_rq_0(mod, b, "get_candidate_triangle_barycentric_coord", mod.ty_f2(), q, true);
-  ValueId ff    = call_rq_0(mod, b, "is_candidate_triangle_front_facing", mod.ty_i1(), q);
-  ValueId pdata = call_rq_0(mod, b, "get_candidate_primitive_data", mod.ty_ptr(mod.ty_i8(), 1u), q);
-  emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(28),  b.select(ff, mod.c_i32(0xFE), mod.c_i32(0xFF)), 4u);
-  emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(60),  ct, 4u);
+  const uint32_t mask = rt_eff_ctx_mask(c);
+  populate_rt_ctx_query(c, child_ctx, q, false, geom, dids);
+  emit_trace_tri_hit_attrs(c, q, child_ctx, false, 256);
+  if (mask & P_VK_RT_CTX_NEED_RAY_TMAX) {
+    ValueId ct = call_rq_0(mod, b, "get_candidate_triangle_distance", mod.ty_float(), q, true);
+    emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(60), ct, 4u);
+  }
   emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(112), mod.c_i32(0), 4u);
-  emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(256), bary, 8u);
-  emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(320), lk.rec_ptr64, 8u);
-  emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(344), b.cast(Op::PtrToInt, pdata, mod.ty_i64()), 8u);
-  emit_vft_call_from_env(mod, b, rt_env, lk.vft_idx, pl_ptr, child_ctx);
+  if (mask & P_VK_RT_CTX_NEED_SBT_REC) {
+    emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(320), lk.rec_ptr64, 8u);
+  }
+  if (!emit_rt_stage_dispatch(c, rt_env, lk.vft_idx, pl_ptr, child_ctx, BS_SMELTER_STAGE_RAHIT)) return false;
   ValueId st = emit_buf_load(mod, b, child_ctx, 0u, mod.c_i32(112), mod.ty_i32(), 4u);
   BlockId ah_acc = b.new_block();
   b.cond_br(b.icmp(ICmpPred::Eq, st, mod.c_i32(1)), dn_bb, ah_acc);
@@ -379,9 +450,10 @@ void emit_trace_cand_tri(LowerCtx &c, ValueId q, ValueId child_ctx, ValueId rt_e
   b.br(dn_bb);
 
   b.set_block(dn_bb);
+  return true;
 }
 
-void emit_trace_cand_aabb(LowerCtx &c, ValueId q, ValueId child_ctx, ValueId rt_env,
+bool emit_trace_cand_aabb(LowerCtx &c, ValueId q, ValueId child_ctx, ValueId rt_env,
                           ValueId pl_ptr, ValueId sbt_off, ValueId sbt_str, ValueId eff_rf, ValueId tmax) {
   Module &mod = c.mod;
   Builder &b = *c.b_ptr;
@@ -398,7 +470,7 @@ void emit_trace_cand_aabb(LowerCtx &c, ValueId q, ValueId child_ctx, ValueId rt_
   b.cond_br(lk.ok, run_bb, dn_bb);
 
   b.set_block(run_bb);
-  populate_rt_ctx_query(c, child_ctx, q, false);
+  populate_rt_ctx_query(c, child_ctx, q, false, geom, dids);
   ValueId cty    = call_rq_0(mod, b, "get_committed_intersection_type", mod.ty_i32(), q);
   ValueId ct     = b.select(b.icmp(ICmpPred::Eq, cty, mod.c_i32(0)), tmax,
                             call_rq_0(mod, b, "get_committed_distance", mod.ty_float(), q, true));
@@ -413,20 +485,24 @@ void emit_trace_cand_aabb(LowerCtx &c, ValueId q, ValueId child_ctx, ValueId rt_
   emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(116), ah_vi, 4u);
   emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(120), is_op, 4u);
   emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(124), mod.c_i32(0), 4u);
-  emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(320), lk.rec_ptr64, 8u);
-  emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(328), q, 8u);
-  emit_vft_call_from_env(mod, b, rt_env, lk.vft_idx, pl_ptr, child_ctx);
+  if (rt_eff_ctx_mask(c) & P_VK_RT_CTX_NEED_SBT_REC) {
+    emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(320), lk.rec_ptr64, 8u);
+  }
+  if (!c.rt_inline_call_fn) emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(328), q, 8u);
+  if (!emit_rt_stage_dispatch(c, rt_env, lk.vft_idx, pl_ptr, child_ctx, BS_SMELTER_STAGE_RINT, q)) return false;
   b.br(dn_bb);
 
   b.set_block(dn_bb);
+  return true;
 }
 
-void emit_trace_committed_hit(LowerCtx &c, ValueId q, ValueId comm_ty, ValueId child_ctx,
+bool emit_trace_committed_hit(LowerCtx &c, ValueId q, ValueId comm_ty, ValueId child_ctx,
                               ValueId rt_env, ValueId pl_ptr, ValueId sbt_off, ValueId sbt_str, ValueId eff_rf) {
   Module &mod = c.mod;
   Builder &b = *c.b_ptr;
-  BlockId chk_bb = b.new_block(), run_bb = b.new_block(), tri_bb = b.new_block();
-  BlockId prc_bb = b.new_block(), call_bb = b.new_block(), dn_bb = b.new_block();
+  const uint32_t mask = rt_eff_ctx_mask(c);
+  const bool no_rint = (c.opts.rt_pipe_hints & P_VK_RT_PIPE_HINT_NO_RINT) != 0u;
+  BlockId chk_bb = b.new_block(), run_bb = b.new_block(), dn_bb = b.new_block();
   ValueId skip_ch = b.icmp(ICmpPred::Ne, b.binop(Op::And, eff_rf, mod.c_i32(8)), mod.c_i32(0));
   b.cond_br(skip_ch, dn_bb, chk_bb);
 
@@ -439,31 +515,42 @@ void emit_trace_committed_hit(LowerCtx &c, ValueId q, ValueId comm_ty, ValueId c
   b.cond_br(lk.ok, run_bb, dn_bb);
 
   b.set_block(run_bb);
-  populate_rt_ctx_query(c, child_ctx, q, true);
-  emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(60),
-                 call_rq_0(mod, b, "get_committed_distance", mod.ty_float(), q, true), 4u);
-  emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(320), lk.rec_ptr64, 8u);
+  populate_rt_ctx_query(c, child_ctx, q, true, geom, dids);
+  if (mask & P_VK_RT_CTX_NEED_RAY_TMAX) {
+    emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(60),
+                   call_rq_0(mod, b, "get_committed_distance", mod.ty_float(), q, true), 4u);
+  }
+  if (mask & P_VK_RT_CTX_NEED_SBT_REC) {
+    emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(320), lk.rec_ptr64, 8u);
+  }
+  if (no_rint) {
+    emit_trace_tri_hit_attrs(c, q, child_ctx, true, 288);
+    if (!emit_rt_stage_dispatch(c, rt_env, lk.vft_idx, pl_ptr, child_ctx, BS_SMELTER_STAGE_RCHIT)) return false;
+    b.br(dn_bb);
+    b.set_block(dn_bb);
+    return true;
+  }
+
+  BlockId tri_bb = b.new_block(), prc_bb = b.new_block(), call_bb = b.new_block();
   b.cond_br(b.icmp(ICmpPred::Eq, comm_ty, mod.c_i32(1)), tri_bb, prc_bb);
 
   b.set_block(tri_bb);
-  ValueId ff    = call_rq_0(mod, b, "is_committed_triangle_front_facing", mod.ty_i1(), q);
-  ValueId bary  = call_rq_0(mod, b, "get_committed_triangle_barycentric_coord", mod.ty_f2(), q, true);
-  ValueId pdata = call_rq_0(mod, b, "get_committed_primitive_data", mod.ty_ptr(mod.ty_i8(), 1u), q);
-  emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(28),  b.select(ff, mod.c_i32(0xFE), mod.c_i32(0xFF)), 4u);
-  emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(288), bary, 8u);
-  emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(344), b.cast(Op::PtrToInt, pdata, mod.ty_i64()), 8u);
+  emit_trace_tri_hit_attrs(c, q, child_ctx, true, 288);
   b.br(call_bb);
 
   b.set_block(prc_bb);
-  ValueId chk = emit_buf_load(mod, b, child_ctx, 0u, mod.c_i32(336), mod.ty_i32(), 4u);
-  emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(28), chk, 4u);
+  if (mask & P_VK_RT_CTX_NEED_HIT_KIND) {
+    ValueId chk = emit_buf_load(mod, b, child_ctx, 0u, mod.c_i32(336), mod.ty_i32(), 4u);
+    emit_buf_store(mod, b, child_ctx, 0u, mod.c_i32(28), chk, 4u);
+  }
   b.br(call_bb);
 
   b.set_block(call_bb);
-  emit_vft_call_from_env(mod, b, rt_env, lk.vft_idx, pl_ptr, child_ctx);
+  if (!emit_rt_stage_dispatch(c, rt_env, lk.vft_idx, pl_ptr, child_ctx, BS_SMELTER_STAGE_RCHIT)) return false;
   b.br(dn_bb);
 
   b.set_block(dn_bb);
+  return true;
 }
 
 ValueId emit_is_null_tlas(Module &mod, Builder &b, ValueId tlas) {
@@ -492,7 +579,8 @@ void emit_rq_reset(Module &mod, Builder &b, ValueId q, ValueId ro, ValueId rd,
 }
 
 bool lower_trace_ray_op(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint32_t len) {
-  if (len < 12u || c.rt_ctx_param == UINT32_MAX || c.rt_res_param == UINT32_MAX) return false;
+  ValueId pctx = rt_get_ctx(c);
+  if (len < 12u || !pctx.valid() || c.rt_res_param == UINT32_MAX) return false;
   for (uint32_t k = 1u; k <= 11u; k++) {
     uint32_t wid = self.words[pos + k];
     if (wid >= self.id_bound || !c.vals[wid].valid) return false;
@@ -503,7 +591,7 @@ bool lower_trace_ray_op(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint32_t le
   ValueId pl_ptr = vals[self.words[pos + 11u]].base_ptr_val;
   if (!pl_ptr.valid()) return false;
 
-  ValueId pctx = b.param(c.rt_ctx_param), rt_env = b.param(c.rt_res_param);
+  ValueId rt_env = b.param(c.rt_res_param);
   ValueId ctx = ensure_rt_ctx(c), q = ensure_rt_trace_rq(c);
   ValueId tlas   = vals[self.words[pos + 1u]].v;
   ValueId raw_rf = vals[self.words[pos + 2u]].v;
@@ -516,6 +604,11 @@ bool lower_trace_ray_op(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint32_t le
   ValueId ro   = vals[self.words[pos + 7u]].v, tmin = vals[self.words[pos + 8u]].v;
   ValueId rd   = vals[self.words[pos + 9u]].v, tmax = vals[self.words[pos + 10u]].v;
 
+  const uint32_t hints = c.opts.rt_pipe_hints;
+  const bool no_rint       = (hints & P_VK_RT_PIPE_HINT_NO_RINT) != 0u;
+  const bool no_aabb       = no_rint && ((hints & P_VK_RT_PIPE_HINT_NO_AABB_GEOM) != 0u);
+  const bool no_live_rmiss = (hints & P_VK_RT_PIPE_HINT_NO_LIVE_RMISS) != 0u;
+
   store_v3_packed(mod, b, ctx, 0,  load_v3_packed(mod, b, pctx, 0,  mod.ty_i32(), mod.ty_i3()));
   /* IncomingRayFlagsKHR reflects the OpTraceRayKHR rayFlags operand, excluding pipeline skip flags. */
   emit_buf_store(mod, b, ctx, 0u, mod.c_i32(12), raw_rf, 4u);
@@ -524,27 +617,38 @@ bool lower_trace_ray_op(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint32_t le
   emit_buf_store(mod, b, ctx, 0u, mod.c_i32(44), tmin, 4u);
   store_v3_packed(mod, b, ctx, 48, rd);
   emit_buf_store(mod, b, ctx, 0u, mod.c_i32(92), cm, 4u);
-  BlockId go_bb = b.new_block(), lp_bb = b.new_block(), cand_bb = b.new_block(), tri_bb = b.new_block(), aabb_bb = b.new_block();
-  BlockId post_bb = b.new_block(), hit_bb = b.new_block(), miss_bb = b.new_block(), miss_go = b.new_block(), cont_bb = b.new_block();
+
+  BlockId go_bb = b.new_block(), lp_bb = b.new_block(), tri_bb = b.new_block();
+  BlockId post_bb = b.new_block(), hit_bb = b.new_block(), cont_bb = b.new_block();
+  BlockId miss_bb = no_live_rmiss ? cont_bb : b.new_block();
   if ((c.opts.robust_flags & BS_SMELTER_ROBUST_NULL_TEX) != 0u) b.cond_br(emit_is_null_tlas(mod, b, tlas), miss_bb, go_bb);
   else b.br(go_bb);
   b.set_block(go_bb);
   emit_rq_reset(mod, b, q, ro, rd, tmin, tmax, tlas, cm, rf);
   b.br(lp_bb);
 
-  b.set_block(lp_bb);
-  b.cond_br(call_rq_0(mod, b, "next", mod.ty_i1(), q), cand_bb, post_bb);
+  if (no_aabb) {
+    b.set_block(lp_bb);
+    b.cond_br(call_rq_0(mod, b, "next", mod.ty_i1(), q), tri_bb, post_bb);
+  } else {
+    BlockId cand_bb = b.new_block();
+    BlockId aabb_bb = no_rint ? lp_bb : b.new_block();
+    b.set_block(lp_bb);
+    b.cond_br(call_rq_0(mod, b, "next", mod.ty_i1(), q), cand_bb, post_bb);
 
-  b.set_block(cand_bb);
-  ValueId cty = call_rq_0(mod, b, "get_candidate_intersection_type", mod.ty_i32(), q);
-  b.cond_br(b.icmp(ICmpPred::Eq, cty, mod.c_i32(1)), tri_bb, aabb_bb);
+    b.set_block(cand_bb);
+    ValueId cty = call_rq_0(mod, b, "get_candidate_intersection_type", mod.ty_i32(), q);
+    b.cond_br(b.icmp(ICmpPred::Eq, cty, mod.c_i32(1)), tri_bb, aabb_bb);
+
+    if (!no_rint) {
+      b.set_block(aabb_bb);
+      if (!emit_trace_cand_aabb(c, q, ctx, rt_env, pl_ptr, soff, sstr, rf, tmax)) return false;
+      b.br(lp_bb);
+    }
+  }
 
   b.set_block(tri_bb);
-  emit_trace_cand_tri(c, q, ctx, rt_env, pl_ptr, soff, sstr, rf);
-  b.br(lp_bb);
-
-  b.set_block(aabb_bb);
-  emit_trace_cand_aabb(c, q, ctx, rt_env, pl_ptr, soff, sstr, rf, tmax);
+  if (!emit_trace_cand_tri(c, q, ctx, rt_env, pl_ptr, soff, sstr, rf)) return false;
   b.br(lp_bb);
 
   b.set_block(post_bb);
@@ -552,18 +656,26 @@ bool lower_trace_ray_op(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint32_t le
   b.cond_br(b.icmp(ICmpPred::Ne, comm_ty, mod.c_i32(0)), hit_bb, miss_bb);
 
   b.set_block(hit_bb);
-  emit_trace_committed_hit(c, q, comm_ty, ctx, rt_env, pl_ptr, soff, sstr, rf);
+  if (!emit_trace_committed_hit(c, q, comm_ty, ctx, rt_env, pl_ptr, soff, sstr, rf)) return false;
   b.br(cont_bb);
 
-  b.set_block(miss_bb);
-  SbtLookupResult mlk = emit_sbt_lookup(mod, b, rt_env, 120, 144, midx, 24);
-  b.cond_br(mlk.ok, miss_go, cont_bb);
+  if (!no_live_rmiss) {
+    const uint32_t mask = rt_eff_ctx_mask(c);
+    BlockId miss_go = b.new_block();
+    b.set_block(miss_bb);
+    SbtLookupResult mlk = emit_sbt_lookup(mod, b, rt_env, 120, 144, midx, 24);
+    b.cond_br(mlk.ok, miss_go, cont_bb);
 
-  b.set_block(miss_go);
-  emit_buf_store(mod, b, ctx, 0u, mod.c_i32(60),  tmax, 4u);
-  emit_buf_store(mod, b, ctx, 0u, mod.c_i32(320), mlk.rec_ptr64, 8u);
-  emit_vft_call_from_env(mod, b, rt_env, mlk.vft_idx, pl_ptr, ctx);
-  b.br(cont_bb);
+    b.set_block(miss_go);
+    if (mask & P_VK_RT_CTX_NEED_RAY_TMAX) {
+      emit_buf_store(mod, b, ctx, 0u, mod.c_i32(60), tmax, 4u);
+    }
+    if (mask & P_VK_RT_CTX_NEED_SBT_REC) {
+      emit_buf_store(mod, b, ctx, 0u, mod.c_i32(320), mlk.rec_ptr64, 8u);
+    }
+    if (!emit_rt_stage_dispatch(c, rt_env, mlk.vft_idx, pl_ptr, ctx, BS_SMELTER_STAGE_RMISS)) return false;
+    b.br(cont_bb);
+  }
 
   b.set_block(cont_bb);
   c.cur_bb = cont_bb;
@@ -571,14 +683,15 @@ bool lower_trace_ray_op(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint32_t le
 }
 
 bool lower_exec_callable_op(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint32_t len) {
-  if (len < 3u || c.rt_ctx_param == UINT32_MAX || c.rt_res_param == UINT32_MAX) return false;
+  ValueId pctx = rt_get_ctx(c);
+  if (len < 3u || !pctx.valid() || c.rt_res_param == UINT32_MAX || c.rt_inline_call_fn) return false;
   uint32_t idx_id = self.words[pos + 1u], cd_id = self.words[pos + 2u];
   if (idx_id >= self.id_bound || cd_id >= self.id_bound || !c.vals[idx_id].valid || !c.vals[cd_id].valid) return false;
   ValueId cd_ptr = c.vals[cd_id].base_ptr_val;
   if (!cd_ptr.valid()) return false;
   Module &mod = c.mod;
   Builder &b = *c.b_ptr;
-  ValueId pctx = b.param(c.rt_ctx_param), rt_env = b.param(c.rt_res_param);
+  ValueId rt_env = b.param(c.rt_res_param);
   SbtLookupResult lk = emit_sbt_lookup(mod, b, rt_env, 136, 160, c.vals[idx_id].v, 24);
   BlockId go_bb = b.new_block(), dn_bb = b.new_block();
   b.cond_br(lk.ok, go_bb, dn_bb);
@@ -597,8 +710,9 @@ bool lower_exec_callable_op(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint32_
 }
 
 bool lower_report_isect_op(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint32_t len) {
+  ValueId ctx = rt_get_ctx(c), pl = rt_get_pl(c);
   if (len < 5u || c.opts.stage != BS_SMELTER_STAGE_RINT ||
-      c.rt_ctx_param == UINT32_MAX || c.rt_res_param == UINT32_MAX || c.rt_pl_param == UINT32_MAX) return false;
+      !ctx.valid() || c.rt_res_param == UINT32_MAX || !pl.valid()) return false;
   uint32_t rtid = self.words[pos + 1u], rid = self.words[pos + 2u];
   uint32_t t_id = self.words[pos + 3u], hk_id = self.words[pos + 4u];
   if (rid >= self.id_bound || t_id >= self.id_bound || hk_id >= self.id_bound ||
@@ -606,7 +720,7 @@ bool lower_report_isect_op(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint32_t
 
   Module &mod = c.mod;
   Builder &b = *c.b_ptr;
-  ValueId ctx = b.param(c.rt_ctx_param), rt_env = b.param(c.rt_res_param), pl = b.param(c.rt_pl_param);
+  ValueId rt_env = b.param(c.rt_res_param);
   ValueId hit_t = c.vals[t_id].v, hit_k = c.vals[hk_id].v;
   ValueId res_al = b.alloca_entry(mod.ty_i1(), 1u);
   b.store(res_al, mod.c_i1(false), 1u);
@@ -631,7 +745,7 @@ bool lower_report_isect_op(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint32_t
   b.cond_br(run_ah, ah_bb, com_bb);
 
   b.set_block(ah_bb);
-  emit_vft_call_from_env(mod, b, rt_env, ah_vi, pl, ctx);
+  if (!emit_rt_stage_dispatch(c, rt_env, ah_vi, pl, ctx, BS_SMELTER_STAGE_RAHIT)) return false;
   ValueId st = emit_buf_load(mod, b, ctx, 0u, mod.c_i32(112), mod.ty_i32(), 4u);
   emit_buf_store(mod, b, ctx, 0u, mod.c_i32(124),
                  b.select(b.icmp(ICmpPred::Eq, st, mod.c_i32(2)), mod.c_i32(1), mod.c_i32(0)), 4u);
@@ -643,7 +757,9 @@ bool lower_report_isect_op(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint32_t
   b.br(dn_bb);
 
   b.set_block(com_bb);
-  ValueId q = emit_buf_load(mod, b, ctx, 0u, mod.c_i32(328), mod.ty_ray_query_ptr(), 8u);
+  ValueId q = c.rt_parent_rq.valid()
+                  ? c.rt_parent_rq
+                  : emit_buf_load(mod, b, ctx, 0u, mod.c_i32(328), mod.ty_ray_query_ptr(), 8u);
   FuncId cfn = mod.declare_func(bs_mem::Str("air.commit_bounding_box_intersection_intersection_query") + kRqSuf,
                                 mod.ty_void(), {mod.ty_ray_query_ptr(), mod.ty_float()});
   b.call(cfn, {q, hit_t}, false);
@@ -660,7 +776,12 @@ bool lower_report_isect_op(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint32_t
   b.set_block(term_bb);
   call_rq_0(mod, b, "abort", mod.ty_void(), q);
   self.emit_dealloc_ray_queries(c);
-  b.ret_void();
+  if (c.embed_mode && c.embed_ret_bb.valid()) {
+    b.br(c.embed_ret_bb);
+    c.add_edge(term_bb, c.embed_ret_bb);
+  } else {
+    b.ret_void();
+  }
 
   b.set_block(dn_bb);
   c.cur_bb = dn_bb;
@@ -868,12 +989,18 @@ bool lower_convert_u_to_as_op(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint3
 }
 
 bool lower_ignore_or_term_ray_op(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint32_t) {
-  if (c.opts.stage != BS_SMELTER_STAGE_RAHIT || c.rt_ctx_param == UINT32_MAX) return false;
+  ValueId ctx = rt_get_ctx(c);
+  if (c.opts.stage != BS_SMELTER_STAGE_RAHIT || !ctx.valid()) return false;
   uint32_t op = self.words[pos] & 0xFFFFu;
   int32_t st = (op == OpIgnoreIntersectionKHR) ? 1 : 2;
-  emit_buf_store(c.mod, *c.b_ptr, c.b_ptr->param(c.rt_ctx_param), 0u, c.mod.c_i32(112), c.mod.c_i32(st), 4u);
+  emit_buf_store(c.mod, *c.b_ptr, ctx, 0u, c.mod.c_i32(112), c.mod.c_i32(st), 4u);
   self.emit_dealloc_ray_queries(c);
-  c.b_ptr->ret_void();
+  if (c.embed_mode && c.embed_ret_bb.valid()) {
+    c.b_ptr->br(c.embed_ret_bb);
+    c.add_edge(c.cur_bb, c.embed_ret_bb);
+  } else {
+    c.b_ptr->ret_void();
+  }
   c.bb_terminated = true;
   return true;
 }
@@ -951,6 +1078,8 @@ void SpvLowerer::init_rt_vars(LowerCtx &c) {
   auto &vals = c.vals;
   TypeId i8p0 = mod.ty_ptr(mod.ty_i8(), 0u);
   TypeId i8p1 = mod.ty_ptr(mod.ty_i8(), 1u);
+  ValueId pl_val  = rt_get_pl(c);
+  ValueId ctx_val = rt_get_ctx(c);
   for (uint32_t vid = 1u; vid < id_bound; vid++) {
     if (!vars[vid].valid) continue;
     const SVar &sv = vars[vid];
@@ -965,22 +1094,22 @@ void SpvLowerer::init_rt_vars(LowerCtx &c) {
       mv.dyn_byte_off = mod.c_i32(0);
       continue;
     }
-    if ((sv.sc == kScIncomingRayPayload || sv.sc == kScIncomingCallableData) && c.rt_pl_param != UINT32_MAX) {
-      mv.base_ptr_val = b.param(c.rt_pl_param);
+    if ((sv.sc == kScIncomingRayPayload || sv.sc == kScIncomingCallableData) && pl_val.valid()) {
+      mv.base_ptr_val = pl_val;
       mv.addrspace = 0u;
       mv.dyn_byte_off = mod.c_i32(0);
       continue;
     }
-    if (c.rt_ctx_param == UINT32_MAX) continue;
+    if (!ctx_val.valid()) continue;
     if (sv.sc == kScHitAttribute) {
       int32_t attr_off = (c.opts.stage == BS_SMELTER_STAGE_RCHIT) ? 288 : 256;
-      mv.base_ptr_val = b.gep(mod.ty_i8(), b.param(c.rt_ctx_param), {mod.c_i32(attr_off)});
+      mv.base_ptr_val = b.gep(mod.ty_i8(), ctx_val, {mod.c_i32(attr_off)});
       mv.addrspace = 0u;
       mv.dyn_byte_off = mod.c_i32(0);
       continue;
     }
     if (sv.sc == kScShaderRecordBufferKHR) {
-      ValueId rec64 = emit_buf_load(mod, b, b.param(c.rt_ctx_param), 0u, mod.c_i32(320), mod.ty_i64(), 8u);
+      ValueId rec64 = emit_buf_load(mod, b, ctx_val, 0u, mod.c_i32(320), mod.ty_i64(), 8u);
       mv.base_ptr_val = b.cast(Op::IntToPtr, rec64, i8p1);
       mv.addrspace = 1u;
       mv.dyn_byte_off = mod.c_i32(0);
@@ -990,7 +1119,7 @@ void SpvLowerer::init_rt_vars(LowerCtx &c) {
     if ((sv.builtin == (int32_t)kBiObjectToWorld || sv.builtin == (int32_t)kBiWorldToObject) &&
         types[sv.val_type_id].kind == STypeKind::Mat) {
       int32_t mat_off = (sv.builtin == (int32_t)kBiObjectToWorld) ? 128 : 192;
-      mv.base_ptr_val = b.gep(mod.ty_i8(), b.param(c.rt_ctx_param), {mod.c_i32(mat_off)});
+      mv.base_ptr_val = b.gep(mod.ty_i8(), ctx_val, {mod.c_i32(mat_off)});
       mv.addrspace = 0u;
       mv.dyn_byte_off = mod.c_i32(0);
       mv.mat_stride = 16u;
@@ -999,7 +1128,7 @@ void SpvLowerer::init_rt_vars(LowerCtx &c) {
     }
     if (sv.builtin == (int32_t)kBiHitTriangleVertexPositionsKHR &&
         types[sv.val_type_id].kind == STypeKind::Array) {
-      ValueId p64 = emit_buf_load(mod, b, b.param(c.rt_ctx_param), 0u, mod.c_i32(344), mod.ty_i64(), 8u);
+      ValueId p64 = emit_buf_load(mod, b, ctx_val, 0u, mod.c_i32(344), mod.ty_i64(), 8u);
       mv.base_ptr_val = b.cast(Op::IntToPtr, p64, i8p1);
       mv.addrspace = 1u;
       mv.dyn_byte_off = mod.c_i32(0);
@@ -1009,9 +1138,9 @@ void SpvLowerer::init_rt_vars(LowerCtx &c) {
 
 bool SpvLowerer::try_load_rt_builtin(LowerCtx &c, const SVar &sv, const MVal &ptr,
                                      uint32_t res_tid, MVal &out) {
-  if (sv.builtin < 0 || c.rt_ctx_param == UINT32_MAX) return false;
+  ValueId ctx = rt_get_ctx(c);
+  if (sv.builtin < 0 || !ctx.valid()) return false;
   uint32_t bi = (uint32_t)sv.builtin;
-  ValueId ctx = c.b_ptr->param(c.rt_ctx_param);
   for (const RtCtxBuiltinEntry &e : kRtCtxBuiltins) {
     if (e.builtin == bi) return e.fn(c, ctx, ptr, res_tid, e, out);
   }

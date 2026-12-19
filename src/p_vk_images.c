@@ -264,8 +264,8 @@ int  p_vk_images_ensure_3d_stage(p_vk_images_t *tm, uint32_t idx, uint32_t w, ui
                                  uint32_t *out_slot, uint32_t *out_gen) {
     return (tm && tm->phys) ? p_vk_kit_image_ensure_3d_stage(tm->phys, idx, w, h, layers, mtl_fmt, samples, host_frame_n + 2ull, out_slot, out_gen) : 0;
 }
-int  p_vk_images_ensure_fb_stage(p_vk_images_t *tm, uint32_t idx, uint32_t w, uint32_t h, uint32_t mips, uint32_t layers, uint32_t mtl_fmt, uint32_t samples, uint32_t tex_type, uint64_t host_frame_n, uint32_t *out_slot, uint32_t *out_gen) {
-    return (tm && tm->phys) ? p_vk_kit_image_ensure_fb_stage(tm->phys, idx, w, h, mips, layers, mtl_fmt, samples, tex_type, host_frame_n + 2ull, out_slot, out_gen) : 0;
+int  p_vk_images_ensure_fb_stage(p_vk_images_t *tm, const uint32_t *excl_slots, uint32_t excl_cnt, uint32_t w, uint32_t h, uint32_t mips, uint32_t layers, uint32_t mtl_fmt, uint32_t samples, uint32_t tex_type, uint64_t host_frame_n, uint32_t *out_slot, uint32_t *out_gen) {
+    return (tm && tm->phys) ? p_vk_kit_image_ensure_fb_stage(tm->phys, excl_slots, excl_cnt, w, h, mips, layers, mtl_fmt, samples, tex_type, host_frame_n + 2ull, out_slot, out_gen) : 0;
 }
 void p_vk_images_set_bindless_retarget(p_vk_images_t *tm, vk_tex_bindless_retarget_fn fn, void *cb_ctx) { if (tm) { tm->retarget_fn = fn; tm->retarget_ctx = cb_ctx; } }
 void p_vk_images_set_swapchain_state(p_vk_images_t *tm, uint32_t width, uint32_t height, uint32_t mtl_fmt, uint32_t rt_gen, uint32_t depth_gen) {

@@ -1053,6 +1053,7 @@ bool ResourcePlanner::plan_smp_var(Module &mod, SpvLowerer &spv, const LowerOpts
 bool ResourcePlanner::plan_stage(Module &mod, SpvLowerer &spv, const LowerOpts &opts,
                                  const StageResourceIn &in, StageResourcePlan &out,
                                  bs_mem::Vec<TypeId> &ptypes, bs_mem::Vec<ParamMeta> &pmetas) {
+  const size_t init_ptypes = ptypes.size();
   auto fail = [&](const char *reason, uint32_t code, uint32_t line_no) -> bool {
     return fail_stage_res(spv, in, reason, code, line_no);
   };
@@ -1136,7 +1137,7 @@ bool ResourcePlanner::plan_stage(Module &mod, SpvLowerer &spv, const LowerOpts &
   }
 
   out.used_ovf = !out.ovf_loads.empty();
-  if (rt_env_param != UINT32_MAX && ptypes.size() != 3u) return fail("rt_discrete_res", (uint32_t)ptypes.size(), __LINE__);
+  if (rt_env_param != UINT32_MAX && ptypes.size() != init_ptypes) return fail("rt_discrete_res", (uint32_t)ptypes.size(), __LINE__);
   return true;
 }
 

@@ -1,17 +1,19 @@
 # Standalone Blacksmith Patron: vk.patron (Vulkan 1.4 + Private SPIR-V Kit)
 # Builds strictly against an installed Blacksmith SDK (zero Blacksmith repo access).
 
-BLACKSMITH_SDK      ?= /Applications/Blacksmith/SDK
-PATRONS_INSTALL_DIR ?= /Applications/Blacksmith/Patrons
+BLACKSMITH_SDK      ?= $(HOME)/Library/Application Support/Blacksmith/SDK
+PATRONS_INSTALL_DIR ?= $(HOME)/Library/Application Support/Blacksmith/Patrons
 VULKAN_SDK_ROOT     ?= $(firstword $(wildcard $(HOME)/VulkanSDK/*/macOS /usr/local))
 DESTDIR             ?=
+RELEASE_DIR         ?= $(abspath $(CURDIR)/../..)/Release Build
 
-include $(BLACKSMITH_SDK)/share/blacksmith-sdk.mk
+_BS_SP              := $(subst ,, )
+include $(subst $(_BS_SP),\$(_BS_SP),$(BLACKSMITH_SDK))/share/blacksmith-sdk.mk
 
 PATRON_NAME     := vk
 PATRON_TITLE    := Blacksmith Vulkan 1.4 Patron
-PATRON_VERSION  := 1.4.0
-PATRON_PROVIDES := driver.vk
+PATRON_VERSION  := 0.2.0.0
+PATRON_PROVIDES := driver.vk,guest.rpc.vk
 PATRON_REQUIRES :=
 
 BUILD      := build
@@ -34,6 +36,7 @@ KIT_CPP_SRCS := \
 	kit_spirv/src/p_vk_kit_spirv_ops_sync.cpp \
 	kit_spirv/src/p_vk_kit_spirv_parse.cpp \
 	kit_spirv/src/p_vk_kit_spirv_pipeline_geom.cpp \
+	kit_spirv/src/p_vk_kit_spirv_pipeline_rt.cpp \
 	kit_spirv/src/p_vk_kit_spirv_reflect.cpp \
 	kit_spirv/src/p_vk_kit_spirv_res.cpp \
 	kit_spirv/src/p_vk_kit_spirv_sig.cpp \
@@ -84,6 +87,7 @@ VK_C_SRCS := \
 	src/p_vk_pass_sched.c \
 	src/p_vk_postfx_takeover.c \
 	src/p_vk_renderpass.c \
+	src/p_vk_rpc.c \
 	src/p_vk_rt_pipes.c \
 	src/p_vk_rt_serial.c \
 	src/p_vk_shader_sched.c \
@@ -100,7 +104,7 @@ KIT_INC   := -Ikit_spirv -Ikit_spirv/src
 VK_INC    := -Iinclude -Isrc -Ikit_spirv
 VK_CXX    := $(BS_PATRON_CXXFLAGS) -DBS_OSX_DEPLOYMENT_MAJOR=26
 
-.PHONY: all audit test corpus-bench install clean
+.PHONY: all audit test corpus-bench install release clean
 
 all: $(BUNDLE_BIN)
 
@@ -123,17 +127,18 @@ $(OBJ)/p_vk_ext_registry_gen.o: $(GEN)/p_vk_ext_registry_gen.c src/p_vk_ext_regi
 	$(BS_CC) $(BS_PATRON_CFLAGS) $(VK_INC) -MMD -MP -c $< -o $@
 
 $(OBJ)/%.o: src/%.c | $(OBJ)
-	$(BS_CC) $(BS_PATRON_CFLAGS) $(VK_INC) -MMD -MP -c $< -o $@
+	$(BS_CC) $(BS_PATRON_CFLAGS) $(VK_INC) -DP_PATRON_VERSION_STR='"$(PATRON_VERSION)"' -MMD -MP -c $< -o $@
 
-$(ENTRY_OBJ): $(BS_SDK_ENTRY_C) | $(OBJ)
+$(ENTRY_OBJ): $(BS_SDK_ENTRY_C_MK) | $(OBJ)
 	$(BS_CC) $(BS_PATRON_CFLAGS) -DBS_PATRON_ENTRY_FN=p_vk_get_contract_v1 \
 		-DBS_PATRON_META_STEM='"vk"' -DBS_PATRON_META_TITLE='"$(PATRON_TITLE)"' \
-		-c $< -o $@
+		-c "$<" -o $@
 
-$(BUNDLE_BIN): $(VK_OBJS) $(ENTRY_OBJ) $(LIB_KIT) $(BS_SDK_HOST_LIB) | $(BUILD)
-	$(BS_CXX) $(BS_PATRON_LDFLAGS) -o $(OBJ)/vk.bin $(VK_OBJS) $(ENTRY_OBJ) $(LIB_KIT) $(BS_SDK_HOST_LIB)
-	$(BS_SDK_PACK) --name "$(PATRON_NAME)" --bin "$(OBJ)/vk.bin" --out "$(BUNDLE)" \
+$(BUNDLE_BIN): $(VK_OBJS) $(ENTRY_OBJ) $(LIB_KIT) $(BS_SDK_HOST_LIB_MK) | $(BUILD)
+	$(BS_CXX) $(BS_PATRON_LDFLAGS) -o $(OBJ)/vk.bin $(VK_OBJS) $(ENTRY_OBJ) $(LIB_KIT) "$(BS_SDK_HOST_LIB)"
+	"$(BS_SDK_PACK)" --name "$(PATRON_NAME)" --bin "$(OBJ)/vk.bin" --out "$(BUNDLE)" \
 		--title "$(PATRON_TITLE)" --version "$(PATRON_VERSION)" \
+		--min-sdk "$(BS_SDK_VERSION)" \
 		--provides "$(PATRON_PROVIDES)"
 	@rm -f "$(OBJ)/vk.bin"
 
@@ -141,6 +146,9 @@ audit: all
 	@test -f $(BUNDLE_BIN) || { echo "[FAIL] missing $(BUNDLE_BIN)"; exit 1; }
 	@test -f $(BUNDLE)/Contents/Info.plist || { echo "[FAIL] missing Info.plist"; exit 1; }
 	@test -f $(BUNDLE)/Contents/Resources/manifest.conf || { echo "[FAIL] missing manifest.conf"; exit 1; }
+	@grep -qx 'version = $(PATRON_VERSION)' $(BUNDLE)/Contents/Resources/manifest.conf || { echo "[FAIL] manifest version != $(PATRON_VERSION)"; exit 1; }
+	@grep -qx 'min_sdk_version = $(BS_SDK_VERSION)' $(BUNDLE)/Contents/Resources/manifest.conf || { echo "[FAIL] manifest min_sdk_version != $(BS_SDK_VERSION)"; exit 1; }
+	@[ "$$(plutil -extract BSFullVersion raw $(BUNDLE)/Contents/Info.plist 2>/dev/null)" = "$(PATRON_VERSION)" ] || { echo "[FAIL] Info.plist BSFullVersion != $(PATRON_VERSION)"; exit 1; }
 	@otool -hv $(BUNDLE_BIN) | grep -q 'BUNDLE' || { echo "[FAIL] $(BUNDLE_BIN) is not MH_BUNDLE"; exit 1; }
 	@exp=$$(nm -gU $(BUNDLE_BIN) | awk '{print $$3}' | sort); \
 	  [ "$$exp" = "_bs_forge_plugin_get_abi_v1" ] || { echo "[FAIL] bad exports: $$exp"; exit 1; }
@@ -158,10 +166,18 @@ audit: all
 	  echo "[FAIL] Rule-6 mutable global detected!"; exit 1; \
 	fi
 	@codesign --verify --deep --strict $(BUNDLE) || { echo "[FAIL] codesign verify failed"; exit 1; }
-	@echo "[PASS] $(PATRON_NAME).patron standalone SDK audit clean (MH_BUNDLE, 1 export, 0 frameworks, 0 globals, codesign OK)"
+	@python3 "$(BS_SDK_SOURCE_AUDIT)" --check-source blacksmith-source.json --patron-manifest "$(BUNDLE)/Contents/Resources/manifest.conf"
+	@echo "[PASS] $(PATRON_NAME).patron standalone SDK audit clean (MH_BUNDLE, 1 export, 0 frameworks, 0 globals, source manifest & codesign OK)"
 	@python3 scripts/gen_vk_ext_registry.py --self-test
 
 test: all
+	$(BS_CC) $(BS_HOST_CFLAGS) -Iinclude -Itests -c tests/vk_test_harness.c -o $(OBJ)/test_vk_test_harness.o
+	$(BS_CC) $(BS_HOST_CFLAGS) -Iinclude -Itests -c tests/test_vk_feedback_loop_gpu.c -o $(OBJ)/test_vk_feedback_loop_gpu.o
+	$(BS_CXX) -arch arm64 $(OBJ)/test_vk_feedback_loop_gpu.o $(OBJ)/test_vk_test_harness.o $(VK_OBJS) $(LIB_KIT) $(BS_HOST_LDFLAGS) -o $(BUILD)/test_vk_feedback_loop_gpu
+	BS_CORE_STRICT=1 BLACKSMITH_VK_STRICT=1 MTL_DEBUG_LAYER=1 $(BUILD)/test_vk_feedback_loop_gpu
+	$(BS_CC) $(BS_HOST_CFLAGS) -Iinclude -Itests -Ikit_spirv -c tests/test_vk_rt_opt_gpu.c -o $(OBJ)/test_vk_rt_opt_gpu.o
+	$(BS_CXX) -arch arm64 $(OBJ)/test_vk_rt_opt_gpu.o $(OBJ)/test_vk_test_harness.o $(VK_OBJS) $(LIB_KIT) $(BS_HOST_LDFLAGS) -o $(BUILD)/test_vk_rt_opt_gpu
+	BS_CORE_STRICT=1 BLACKSMITH_VK_STRICT=1 MTL_DEBUG_LAYER=1 $(BUILD)/test_vk_rt_opt_gpu
 	$(BS_CC) $(BS_HOST_CFLAGS) -Iinclude -I$(VULKAN_SDK_ROOT)/include tests/test_p_vk_khronos_bridge_gpu.c $(BS_HOST_LDFLAGS) -o $(BUILD)/test_p_vk_khronos_bridge_gpu
 	@if [ -f "$(BS_SDK_KH_LIB)" ] || ( [ -n "$$BLACKSMITH_VK_KHRONOS_LIB" ] && [ -f "$$BLACKSMITH_VK_KHRONOS_LIB" ] ); then \
 	  BS_CORE_STRICT=1 BLACKSMITH_VK_STRICT=1 MTL_DEBUG_LAYER=1 $(BUILD)/test_p_vk_khronos_bridge_gpu $(CURDIR)/$(BUNDLE); \
@@ -169,7 +185,7 @@ test: all
 	  echo "[PASS] test_p_vk_khronos_bridge_gpu compiled cleanly against SDK (install blacksmith_vk_khronos.bsmith or set BLACKSMITH_VK_KHRONOS_LIB to execute borrowed Khronos bridge)"; \
 	fi
 
-corpus-bench: $(LIB_KIT) $(BS_SDK_HOST_LIB) | $(OBJ) $(BUILD)
+corpus-bench: $(LIB_KIT) $(BS_SDK_HOST_LIB_MK) | $(OBJ) $(BUILD)
 	$(BS_CC) $(BS_HOST_CFLAGS) -Ikit_spirv -c tools/p_vk_smelter_corpus_bench.c -o $(OBJ)/p_vk_smelter_corpus_bench.o
 	$(BS_CXX) $(OBJ)/p_vk_smelter_corpus_bench.o $(LIB_KIT) $(BS_HOST_LDFLAGS) -o $(BUILD)/p_vk_smelter_corpus_bench
 
@@ -178,6 +194,20 @@ install: all
 	@rm -rf "$(DESTDIR)$(PATRONS_INSTALL_DIR)/vk.patron"
 	@cp -R "$(BUNDLE)" "$(DESTDIR)$(PATRONS_INSTALL_DIR)/"
 	@echo "[OK] Installed vk.patron -> $(DESTDIR)$(PATRONS_INSTALL_DIR)/"
+
+release: audit
+	@mkdir -p "$(RELEASE_DIR)/Patrons" "$(BUILD)/release"
+	@rm -rf "$(RELEASE_DIR)/Patrons/vk.patron" "$(BUILD)/release/vk.patron.zip" "$(BUILD)/release/blacksmith-source.json"
+	@cp -R "$(BUNDLE)" "$(RELEASE_DIR)/Patrons/"
+	@codesign --verify --deep --strict "$(RELEASE_DIR)/Patrons/vk.patron" || { echo "[FAIL] codesign verify failed on released vk.patron"; exit 1; }
+	@/usr/bin/ditto -c -k --keepParent "$(BUNDLE)" "$(BUILD)/release/vk.patron.zip"
+	@python3 "$(BS_SDK_SOURCE_AUDIT)" --stamp-release \
+		--source blacksmith-source.json \
+		--out "$(BUILD)/release/blacksmith-source.json" \
+		--tag "v$(PATRON_VERSION)" \
+		--version "$(PATRON_VERSION)" \
+		--asset "patron=$(BUILD)/release/vk.patron.zip"
+	@echo "[OK] Staged vk.patron release -> $(RELEASE_DIR)/Patrons/vk.patron & $(BUILD)/release/vk.patron.zip"
 
 clean:
 	rm -rf $(BUILD)

@@ -670,6 +670,8 @@ struct LowerOpts {
   uint8_t fs_att_logic_fmt[8] = {0, 0, 0, 0, 0, 0, 0, 0}; /* enum p_vk_logic_fmt */
   bool    logic_op_enable = false;
   uint8_t logic_op = 3u;                                  /* VK_LOGIC_OP_COPY */
+  uint32_t rt_ctx_need_mask = 0u;                         /* 0 -> P_VK_RT_CTX_NEED_ALL */
+  uint32_t rt_pipe_hints = 0u;                            /* P_VK_RT_PIPE_HINT_* */
   bool air_trace = false;
   bool strict_verify = false;
   uint32_t opt_level = 2u; /* 0 = O0, 1 = scalar opt, 2 = scalar + AGX opt */
@@ -782,8 +784,14 @@ struct LowerCtx {
   ValueId  vs_sg_lane_val{};
   uint32_t gsz_param = UINT32_MAX;
   uint32_t rt_pl_param = UINT32_MAX, rt_ctx_param = UINT32_MAX, rt_res_param = UINT32_MAX;
+  ValueId  rt_pl_val{}, rt_ctx_val{}, rt_parent_rq{};
   ValueId  rt_ctx_alloca{};
   ValueId  rt_trace_rq{};
+  bs_mem::Vec<ValueId> *host_entry_rqs = nullptr;
+  using RtInlineCallFn = bool (*)(void *user, LowerCtx &caller, uint32_t target_stage,
+                                  ValueId vft_idx, ValueId pl_ptr, ValueId ctx_ptr, ValueId parent_rq);
+  RtInlineCallFn rt_inline_call_fn = nullptr;
+  void          *rt_inline_call_ctx = nullptr;
   uint32_t sg_size_param = UINT32_MAX, sg_id_param = UINT32_MAX, num_sg_param = UINT32_MAX;
   uint32_t vstrides_param = UINT32_MAX, spec_ubo_param = UINT32_MAX, ovf_param = UINT32_MAX;
   ValueId  bda_ptr{}, bmap_ptr{}, btex_ptr{}, dyn_off_ptr{};
@@ -1288,6 +1296,29 @@ bool lower_tess_modules(const TessCompileIn &in, Module &omod, Module &mmod,
                         TessCompileOut &out, StageFailInfo *fail_info = nullptr);
 bool lower_gs_modules(const GsCompileIn &in, Module &omod, Module &mmod,
                       GsCompileOut &out, StageFailInfo *fail_info = nullptr);
+
+struct RtMonoCompileIn {
+  const bs_forge_shader_contract_v1_t  *shader_vt = nullptr;
+  uint32_t                              stage_count = 0u;
+  const p_vk_kit_spirv_rt_mono_stage_t *stages = nullptr;
+  uint32_t                              argbuf_set_mask = 0u;
+  uint32_t                              bind_map_count = 0u;
+  const p_vk_kit_spirv_bind_entry_t    *bind_map = nullptr;
+  uint32_t                              rt_ctx_need_mask = 0u;
+  uint32_t                              rt_pipe_hints = 0u;
+  const char                           *entry_name = "rt_mono_vk";
+  uint32_t                              opt_level = 2u;
+  bool                                  strict_verify = false;
+};
+
+struct RtMonoCompileOut {
+  uint8_t used_ovf = 0u;
+  uint8_t used_bindless = 0u;
+  uint8_t used_bda = 0u;
+};
+
+bool lower_rt_mono_module(const RtMonoCompileIn &in, Module &mod,
+                          RtMonoCompileOut &out, StageFailInfo *fail_info = nullptr);
 
 /* Shared Layer 1b image/var helpers and single-owner ResourcePlanner (smelter_spv_res.cpp) */
 bool   is_supported_live_image(const SType &t, uint32_t id_bound, const bs_mem::Vec<SType> &types);

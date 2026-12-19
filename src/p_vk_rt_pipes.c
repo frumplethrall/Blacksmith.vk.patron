@@ -40,7 +40,9 @@ typedef struct vk_rt_ring_state {
 typedef struct vk_host_rt_pipe {
     uint8_t             valid;
     uint8_t             is_library;
-    uint8_t             _pad[2];
+    uint8_t             lib_present_bits; /* bit0:rint, bit1:rahit, bit2:live_rmiss, bit3:rcall */
+    uint8_t             _pad;
+    uint32_t            lib_ctx_need_mask;
     uint32_t            pipe_flags_rt;
     uint32_t            pl_id;
     uint32_t            max_rec;
@@ -54,6 +56,7 @@ typedef struct vk_host_rt_pipe {
     uint32_t           *bin_gens;
     uint32_t           *stage_mod_ids;
     uint8_t            *stage_types;
+    uint8_t            *stage_noop;
     vk_wire_rt_group_t *groups;
     vk_rt_sbt_handle_t *handles;
 } vk_host_rt_pipe_t;
@@ -239,6 +242,7 @@ static void rt_release_pipe_entry(p_vk_rt_pipes_t *rt, vk_host_rt_pipe_t *p, uin
     bs_mem_host_free(rt->mem, p->bin_gens);
     bs_mem_host_free(rt->mem, p->stage_mod_ids);
     bs_mem_host_free(rt->mem, p->stage_types);
+    bs_mem_host_free(rt->mem, p->stage_noop);
     bs_mem_host_free(rt->mem, p->groups);
     bs_mem_host_free(rt->mem, p->handles);
     (void)bs_mem_zero(rt->mem, p, sizeof(*p));
@@ -800,7 +804,7 @@ static void rt_serial_build_tlas_cb(void *cb_ctx, struct bs_core_cmd_enc *enc,
         if (!rt_translate_vk_instances(rt, enc, dst_slot, &in_bd, &ids_bd)) return;
     }
     (void)rt->d.frame->enc_rt_build_as(enc, dst_as, &ids_bd, rt->env_ring.ring.buf_id, (uint64_t)env_off + raw_alloc);
-    rt_as_barrier(rt, enc, BS_CORE_STAGE_ACCEL_STRUCT_BIT | BS_CORE_STAGE_DISPATCH_BIT | BS_CORE_STAGE_FRAGMENT_BIT);
+    rt_as_barrier(rt, enc, BS_CORE_STAGE_DISPATCH_BIT | BS_CORE_STAGE_FRAGMENT_BIT);
     vk_pass_hazards_mark_global_dirty(rt->d.hazards);
 }
 
@@ -838,8 +842,10 @@ static void rt_exec_as_build_or_refit(p_vk_rt_pipes_t *rt, struct bs_core_cmd_en
     rt_pack_blas_positions(rt, enc, &in_bd, &ids_bd, ext_ids);
     rt_pad_blas_aabbs(rt, enc, &in_bd, &ids_bd, ext_ids);
     if (rt_translate_vk_instances(rt, enc, c->dst_as_slot, &in_bd, &ids_bd)) {
-        const uint32_t kAllRtRead = BS_CORE_STAGE_ACCEL_STRUCT_BIT | BS_CORE_STAGE_DISPATCH_BIT |
-                                    BS_CORE_STAGE_VERTEX_BIT | BS_CORE_STAGE_FRAGMENT_BIT;
+        /* AS->AS hazards (same-AS, same-scratch, BLAS->TLAS) are tracked per-handle in Core Lane 4;
+         * only publish AS writes to shader-reading stages so disjoint BLAS builds overlap concurrently. */
+        const uint32_t kAllRtRead = BS_CORE_STAGE_DISPATCH_BIT | BS_CORE_STAGE_VERTEX_BIT |
+                                    BS_CORE_STAGE_FRAGMENT_BIT;
         if (c->op == VK_RT_OP_BUILD && fr->enc_rt_build_as) {
             (void)fr->enc_rt_build_as(enc, dst_as, &ids_bd, scratch_buf, scratch_off);
             rt_as_barrier(rt, enc, kAllRtRead);
@@ -856,7 +862,7 @@ static void rt_exec_as_copy_or_compact(p_vk_rt_pipes_t *rt, struct bs_core_cmd_e
                                        bs_buf_id buf, uint64_t buf_off) {
     (void)buf; (void)buf_off;
     const bs_forge_frame_contract_v1_t *fr = rt->d.frame;
-    const uint32_t kCompRtRead = BS_CORE_STAGE_ACCEL_STRUCT_BIT | BS_CORE_STAGE_DISPATCH_BIT;
+    const uint32_t kCompRtRead = BS_CORE_STAGE_DISPATCH_BIT;
     p_vk_rt_serial_ctx_t sctx = rt_make_serial_ctx(rt);
     if (c->op == VK_RT_OP_COPY && fr->enc_rt_copy_as) {
         (void)fr->enc_rt_copy_as(enc, src_as, dst_as);
@@ -1008,8 +1014,48 @@ static int rt_dedup_stage_bins(p_vk_rt_pipes_t *rt, uint32_t vrt_id,
     return rc;
 }
 
+enum {
+    RT_PRESENT_RINT           = (1u << 0),
+    RT_PRESENT_RAHIT          = (1u << 1),
+    RT_PRESENT_LIVE_RMISS     = (1u << 2),
+    RT_PRESENT_RCALL          = (1u << 3),
+    RT_PRESENT_NON_RGEN_TRACE = (1u << 4),
+};
+
+static void rt_scan_pipe_stages(const p_vk_rt_pipes_t *rt, const vk_wire_rt_stage_t *own_stages,
+                                uint32_t own_sc, const uint32_t *lib_ids, uint32_t lib_cnt,
+                                p_vk_kit_spirv_rt_stage_info_t *own_info, uint8_t *all_noop,
+                                uint32_t *out_ctx_need, uint8_t *out_present) {
+    uint32_t ctx_need = 0u;
+    uint8_t  present  = 0u;
+    for (uint32_t i = 0u; i < own_sc; i++) {
+        p_vk_kit_spirv_rt_stage_info_t info;
+        (void)p_vk_shader_sched_scan_rt_stage(rt->d.comp, own_stages[i].mod_id,
+                                              own_stages[i].stage, own_stages[i].entry, &info);
+        if (own_info) own_info[i] = info;
+        if (all_noop) all_noop[i] = info.is_noop;
+        if (own_stages[i].stage != BS_SMELTER_STAGE_RGEN) {
+            ctx_need |= info.ctx_need_mask;
+            if (info.has_trace) present |= RT_PRESENT_NON_RGEN_TRACE;
+        }
+        if (own_stages[i].stage == BS_SMELTER_STAGE_RINT) present |= RT_PRESENT_RINT;
+        if (own_stages[i].stage == BS_SMELTER_STAGE_RAHIT) present |= RT_PRESENT_RAHIT;
+        if (own_stages[i].stage == BS_SMELTER_STAGE_RMISS && !info.is_noop) present |= RT_PRESENT_LIVE_RMISS;
+        if (own_stages[i].stage == BS_SMELTER_STAGE_RCALL) present |= RT_PRESENT_RCALL;
+    }
+    for (uint32_t k = 0u; k < lib_cnt; k++) {
+        const vk_host_rt_pipe_t *lib = &rt->pipes[lib_ids[k]];
+        ctx_need |= lib->lib_ctx_need_mask;
+        present  |= lib->lib_present_bits;
+    }
+    *out_ctx_need = ctx_need & P_VK_RT_CTX_NEED_ALL;
+    *out_present  = present;
+}
+
 static int rt_compile_stage_bins(p_vk_rt_pipes_t *rt, uint32_t vrt_id, uint32_t pl_id,
                                  const vk_wire_rt_stage_t *stages, uint32_t stage_count,
+                                 const p_vk_kit_spirv_rt_stage_info_t *stage_info,
+                                 uint32_t pipe_ctx_need, uint32_t pipe_hints,
                                  uint32_t *bin_slots, uint32_t *bin_gens, uint8_t *stage_types) {
     if (stage_count == 0u) return BS_FORGE_OK;
     uint32_t *lib_slots = (uint32_t *)bs_mem_host_calloc(rt->mem, stage_count, sizeof(uint32_t));
@@ -1037,6 +1083,10 @@ static int rt_compile_stage_bins(p_vk_rt_pipes_t *rt, uint32_t vrt_id, uint32_t 
         req.argbuf_set_mask = ab_mask;
         req.bind_map_count  = bm_cnt;
         req.bind_map        = (bm_cnt > 0u) ? bm : NULL;
+        if (!stage_info || stage_info[i].has_trace) {
+            req.rt_ctx_need_mask = pipe_ctx_need;
+            req.rt_pipe_hints    = pipe_hints;
+        }
         if (stages[i].spec_count > 0u) {
             uint32_t sc = (stages[i].spec_count <= P_VK_BIND_MAX_SPECS) ? stages[i].spec_count : P_VK_BIND_MAX_SPECS;
             (void)bs_mem_copy(rt->mem, req.specs, sizeof(req.specs), stages[i].specs, (uint64_t)sc * sizeof(req.specs[0]));
@@ -1059,6 +1109,7 @@ static int rt_compile_stage_bins(p_vk_rt_pipes_t *rt, uint32_t vrt_id, uint32_t 
 }
 
 static void rt_build_sbt_handles(uint32_t vrt_id, uint32_t stage_count,
+                                 const uint8_t *stage_types, const uint8_t *stage_noop,
                                  const vk_wire_rt_group_t *groups, uint32_t group_count,
                                  vk_rt_sbt_handle_t *out) {
     for (uint32_t i = 0u; i < group_count; i++) {
@@ -1069,7 +1120,12 @@ static void rt_build_sbt_handles(uint32_t vrt_id, uint32_t stage_count,
         h->chit_vft_idx    = (groups[i].chit_idx < stage_count)    ? groups[i].chit_idx    : VK_RT_SBT_UNUSED;
         h->ahit_vft_idx    = (groups[i].ahit_idx < stage_count)    ? groups[i].ahit_idx    : VK_RT_SBT_UNUSED;
         h->isect_vft_idx   = (groups[i].isect_idx < stage_count)   ? groups[i].isect_idx   : VK_RT_SBT_UNUSED;
-        h->general_vft_idx = (groups[i].general_idx < stage_count) ? groups[i].general_idx : VK_RT_SBT_UNUSED;
+        uint32_t gen_idx   = (groups[i].general_idx < stage_count) ? groups[i].general_idx : VK_RT_SBT_UNUSED;
+        if (gen_idx != VK_RT_SBT_UNUSED && stage_types && stage_noop &&
+            stage_types[gen_idx] == BS_SMELTER_STAGE_RMISS && stage_noop[gen_idx] != 0u) {
+            gen_idx = VK_RT_SBT_UNUSED;
+        }
+        h->general_vft_idx = gen_idx;
         h->flags           = (groups[i].type == VK_RT_GROUP_PROCEDURAL_HIT) ? 1u : 0u;
     }
 }
@@ -1151,6 +1207,74 @@ static int rt_link_pipe_pso_vft(p_vk_rt_pipes_t *rt, uint32_t max_rec, uint32_t 
     return BS_FORGE_OK;
 }
 
+static int rt_try_build_mono_pipe(p_vk_rt_pipes_t *rt, uint32_t pl_id,
+                                  const vk_wire_rt_stage_t *stages, uint32_t stage_count,
+                                  uint32_t pipe_ctx_need, uint32_t pipe_hints,
+                                  uint8_t *stage_types, uint32_t *out_cpso, uint32_t *out_cgen) {
+    vk_rt_stage_compile_req_t *sreqs = (vk_rt_stage_compile_req_t *)bs_mem_host_calloc(
+        rt->mem, stage_count, sizeof(*sreqs));
+    p_vk_kit_spirv_bind_entry_t *bm = (p_vk_kit_spirv_bind_entry_t *)bs_mem_host_calloc(
+        rt->mem, P_VK_BIND_MAX_BIND_MAP, sizeof(*bm));
+    if (!sreqs || !bm) {
+        bs_mem_host_free(rt->mem, sreqs);
+        bs_mem_host_free(rt->mem, bm);
+        return BS_FORGE_ERR_NOMEM;
+    }
+    uint32_t ab_mask = 0u, bm_cnt = 0u;
+    if (rt->d.desc && pl_id != 0u) {
+        (void)p_vk_descriptors_get_pl_bind_map(rt->d.desc, pl_id, &ab_mask, bm, P_VK_BIND_MAX_BIND_MAP, &bm_cnt);
+    }
+    for (uint32_t i = 0u; i < stage_count; i++) {
+        stage_types[i]        = (uint8_t)stages[i].stage;
+        sreqs[i].stage        = stages[i].stage;
+        sreqs[i].mod_id       = stages[i].mod_id;
+        sreqs[i].spec_count   = stages[i].spec_count;
+        sreqs[i].robust_flags = stages[i].robust_flags;
+        if (stages[i].spec_count > 0u) {
+            uint32_t sc = (stages[i].spec_count <= P_VK_BIND_MAX_SPECS) ? stages[i].spec_count : P_VK_BIND_MAX_SPECS;
+            (void)bs_mem_copy(rt->mem, sreqs[i].specs, sizeof(sreqs[i].specs),
+                              stages[i].specs, (uint64_t)sc * sizeof(sreqs[i].specs[0]));
+        }
+        (void)bs_mem_copy(rt->mem, sreqs[i].entry_name, sizeof(sreqs[i].entry_name),
+                          stages[i].entry, sizeof(sreqs[i].entry_name));
+        sreqs[i].entry_name[sizeof(sreqs[i].entry_name) - 1u] = '\0';
+    }
+    vk_rt_mono_compile_req_t mreq = {
+        stage_count, sreqs, ab_mask, pipe_ctx_need, pipe_hints, bm_cnt, (bm_cnt > 0u) ? bm : NULL
+    };
+    uint32_t lib_slot = 0u, lib_gen = 0u;
+    int rc = p_vk_shader_sched_run_rt_mono(rt->d.comp, &mreq, &lib_slot, &lib_gen);
+    bs_mem_host_free(rt->mem, sreqs);
+    bs_mem_host_free(rt->mem, bm);
+    if (rc != BS_FORGE_OK) return rc;
+
+    uint32_t cslot = vk_id_pool_alloc(rt->cpso_pool, NULL, NULL);
+    if (cslot == 0u || cslot > VK_INT_RT_CPSO_MAX) {
+        if (cslot != 0u) vk_id_pool_free(rt->cpso_pool, cslot);
+        return BS_FORGE_ERR_NOMEM;
+    }
+    uint32_t cgen = ++rt->cpso_gens[cslot];
+    if (cgen == 0u) cgen = ++rt->cpso_gens[cslot];
+    p_vk_kit_pipe_flush_compiles(rt->d.pipes);
+
+    bs_core_compute_pso_desc_t cpso = {0};
+    cpso.slot = cslot; cpso.gen = cgen; cpso.lib_slot = lib_slot; cpso.lib_gen = lib_gen;
+    snprintf(cpso.cs_entry, sizeof(cpso.cs_entry), "%s", "rt_mono_vk");
+    rc = p_vk_kit_pipe_submit_cpso(rt->d.pipes, &cpso, NULL, 0u);
+    if (rc == BS_FORGE_OK) {
+        p_vk_kit_pipe_flush_compiles(rt->d.pipes);
+        bs_cpso_id cid = p_vk_kit_pipe_wait_resolve_cpso(rt->d.pipes, cslot, cgen);
+        if (!BS_CPSO_ID_IS_VALID(cid)) rc = BS_FORGE_ERR_INVALID;
+    }
+    if (rc != BS_FORGE_OK) {
+        rt_destroy_core_slot(rt, BS_CORE_SLOT_COMPUTE_PSO, cslot, cgen, rt_frame_n(rt) + VK_RETIRE_FRAME_MARGIN);
+        vk_id_pool_free(rt->cpso_pool, cslot);
+        return rc;
+    }
+    *out_cpso = cslot; *out_cgen = cgen;
+    return BS_FORGE_OK;
+}
+
 static uint32_t rt_rebase_stage_idx(uint32_t idx, uint32_t base) {
     return (idx != VK_RT_SBT_UNUSED) ? (idx + base) : VK_RT_SBT_UNUSED;
 }
@@ -1174,7 +1298,7 @@ static int rt_measure_pipe_libs(const p_vk_rt_pipes_t *rt, const uint32_t *lib_i
 
 static void rt_append_pipe_libs(p_vk_rt_pipes_t *rt, const uint32_t *lib_ids, uint32_t lib_cnt,
                                 uint32_t own_sc, uint32_t own_gc, vk_host_rt_pipe_t *np,
-                                vk_wire_rt_group_t *all_groups) {
+                                uint8_t *all_noop, vk_wire_rt_group_t *all_groups) {
     uint32_t dst_s = own_sc, dst_g = own_gc;
     for (uint32_t k = 0u; k < lib_cnt; k++) {
         const vk_host_rt_pipe_t *lib = &rt->pipes[lib_ids[k]];
@@ -1185,6 +1309,7 @@ static void rt_append_pipe_libs(p_vk_rt_pipes_t *rt, const uint32_t *lib_ids, ui
             np->bin_gens[dst_s]      = lib->bin_gens[i];
             np->stage_mod_ids[dst_s] = lib->stage_mod_ids ? lib->stage_mod_ids[i] : 0u;
             np->stage_types[dst_s]   = lib->stage_types[i];
+            if (all_noop) all_noop[dst_s] = lib->stage_noop ? lib->stage_noop[i] : 0u;
             if (bs != 0u && bs < P_VK_SLOT_BINFUNC_CAP) rt->bin_refs[bs]++;
             dst_s++;
         }
@@ -1225,7 +1350,6 @@ int p_vk_rt_pipes_create_pipe(p_vk_rt_pipes_t *rt, const vk_create_rt_pipe_pkt_t
     if (!is_lib && (tot_sc == 0u || tot_gc == 0u)) return BS_FORGE_ERR_INVALID;
 
     p_vk_rt_pipes_destroy_pipe(rt, pkt->vrt_id);
-    if (!is_lib && !rt_ensure_entry_lib(rt)) return BS_FORGE_ERR_INVALID;
 
     vk_host_rt_pipe_t np;
     (void)bs_mem_zero(rt->mem, &np, sizeof(np));
@@ -1242,43 +1366,94 @@ int p_vk_rt_pipes_create_pipe(p_vk_rt_pipes_t *rt, const vk_create_rt_pipe_pkt_t
         np.stage_mod_ids = (uint32_t *)bs_mem_host_calloc(rt->mem, tot_sc, sizeof(uint32_t));
         np.stage_types   = (uint8_t *)bs_mem_host_calloc(rt->mem, tot_sc, 1u);
     }
+    uint8_t *all_noop = (tot_sc > 0u) ? (uint8_t *)bs_mem_host_calloc(rt->mem, tot_sc, 1u) : NULL;
+    p_vk_kit_spirv_rt_stage_info_t *own_info = (pkt->stage_count > 0u)
+        ? (p_vk_kit_spirv_rt_stage_info_t *)bs_mem_host_calloc(rt->mem, pkt->stage_count, sizeof(*own_info)) : NULL;
     vk_wire_rt_group_t *all_groups = (tot_gc > 0u)
         ? (vk_wire_rt_group_t *)bs_mem_host_calloc(rt->mem, tot_gc, sizeof(vk_wire_rt_group_t)) : NULL;
     if (tot_gc > 0u) {
         np.handles = (vk_rt_sbt_handle_t *)bs_mem_host_calloc(rt->mem, tot_gc, sizeof(vk_rt_sbt_handle_t));
     }
-    if ((tot_sc > 0u && (!np.bin_slots || !np.bin_gens || !np.stage_mod_ids || !np.stage_types)) ||
+    if ((tot_sc > 0u && (!np.bin_slots || !np.bin_gens || !np.stage_mod_ids || !np.stage_types || !all_noop)) ||
+        (pkt->stage_count > 0u && !own_info) ||
         (tot_gc > 0u && (!all_groups || !np.handles))) {
+        bs_mem_host_free(rt->mem, own_info);
+        bs_mem_host_free(rt->mem, all_noop);
         bs_mem_host_free(rt->mem, all_groups);
         rt_release_pipe_entry(rt, &np, 0ull);
         return BS_FORGE_ERR_NOMEM;
     }
+    uint32_t scanned_ctx = 0u;
+    uint8_t  present_bits = 0u;
+    rt_scan_pipe_stages(rt, own_stages, pkt->stage_count, lib_ids, pkt->lib_count,
+                        own_info, all_noop, &scanned_ctx, &present_bits);
+    np.lib_ctx_need_mask = scanned_ctx;
+    np.lib_present_bits  = present_bits;
+    uint32_t pipe_ctx_need = P_VK_RT_CTX_NEED_ALL;
+    uint32_t pipe_hints    = 0u;
+    if (!is_lib) {
+        pipe_ctx_need = P_VK_RT_CTX_NEED_KNOWN | scanned_ctx;
+        if ((present_bits & RT_PRESENT_RINT) == 0u)       pipe_hints |= P_VK_RT_PIPE_HINT_NO_RINT;
+        if ((present_bits & RT_PRESENT_RAHIT) == 0u)      pipe_hints |= P_VK_RT_PIPE_HINT_NO_RAHIT;
+        if ((present_bits & RT_PRESENT_LIVE_RMISS) == 0u) pipe_hints |= P_VK_RT_PIPE_HINT_NO_LIVE_RMISS;
+    }
     for (uint32_t i = 0u; i < pkt->stage_count; i++) np.stage_mod_ids[i] = own_stages[i].mod_id;
-    int rc = rt_compile_stage_bins(rt, pkt->vrt_id, pkt->pl_id, own_stages, pkt->stage_count,
-                                   np.bin_slots, np.bin_gens, np.stage_types);
-    if (rc == BS_FORGE_OK) {
+    int try_mono = (!is_lib && pkt->lib_count == 0u && np.max_rec <= 1u &&
+                    tot_sc <= P_VK_KIT_SPIRV_MAX_RT_MONO_STAGES &&
+                    (present_bits & (RT_PRESENT_RCALL | RT_PRESENT_NON_RGEN_TRACE)) == 0u);
+    int rc = BS_FORGE_ERR_INVALID;
+    int mono_ok = 0;
+    if (try_mono) {
+        rc = rt_try_build_mono_pipe(rt, pkt->pl_id, own_stages, pkt->stage_count,
+                                    pipe_ctx_need, pipe_hints, np.stage_types,
+                                    &np.cpso_slot, &np.cpso_gen);
+        mono_ok = (rc == BS_FORGE_OK);
+    }
+    if (mono_ok) {
+        bs_mem_host_free(rt->mem, own_info);
         if (pkt->group_count > 0u) {
             (void)bs_mem_copy(rt->mem, all_groups, (uint64_t)tot_gc * sizeof(vk_wire_rt_group_t),
                               own_groups, (uint64_t)pkt->group_count * sizeof(vk_wire_rt_group_t));
         }
-        rt_append_pipe_libs(rt, lib_ids, pkt->lib_count, pkt->stage_count, pkt->group_count, &np, all_groups);
-        if (!is_lib) {
-            rc = rt_link_pipe_pso_vft(rt, np.max_rec, np.pipe_flags_rt, np.stage_types, tot_sc,
-                                      np.bin_slots, np.bin_gens,
-                                      &np.cpso_slot, &np.cpso_gen, &np.vft_slot, &np.vft_gen);
+    } else {
+        if (!is_lib && !rt_ensure_entry_lib(rt)) {
+            rc = BS_FORGE_ERR_INVALID;
+        } else {
+            rc = rt_compile_stage_bins(rt, pkt->vrt_id, pkt->pl_id, own_stages, pkt->stage_count,
+                                       own_info, pipe_ctx_need, pipe_hints,
+                                       np.bin_slots, np.bin_gens, np.stage_types);
+        }
+        bs_mem_host_free(rt->mem, own_info);
+        if (rc == BS_FORGE_OK) {
+            if (pkt->group_count > 0u) {
+                (void)bs_mem_copy(rt->mem, all_groups, (uint64_t)tot_gc * sizeof(vk_wire_rt_group_t),
+                                  own_groups, (uint64_t)pkt->group_count * sizeof(vk_wire_rt_group_t));
+            }
+            rt_append_pipe_libs(rt, lib_ids, pkt->lib_count, pkt->stage_count, pkt->group_count,
+                                &np, all_noop, all_groups);
+            if (!is_lib) {
+                rc = rt_link_pipe_pso_vft(rt, np.max_rec, np.pipe_flags_rt, np.stage_types, tot_sc,
+                                          np.bin_slots, np.bin_gens,
+                                          &np.cpso_slot, &np.cpso_gen, &np.vft_slot, &np.vft_gen);
+            }
         }
     }
     if (rc != BS_FORGE_OK) {
         bs_nibbler_fault(rt->d.nibbler, "subsys.vk", BS_NIB_LEVEL_ERROR, "rt_fallback_or_err", __func__,
                          pkt->vrt_id, tot_sc, BS_NIB_FMT_I32, "rc", (uint32_t)rc);
+        bs_mem_host_free(rt->mem, all_noop);
         bs_mem_host_free(rt->mem, all_groups);
         rt_release_pipe_entry(rt, &np, rt_frame_n(rt) + VK_RETIRE_FRAME_MARGIN);
         return rc;
     }
-    if (tot_gc > 0u) rt_build_sbt_handles(pkt->vrt_id, tot_sc, all_groups, tot_gc, np.handles);
+    if (tot_gc > 0u) {
+        rt_build_sbt_handles(pkt->vrt_id, tot_sc, np.stage_types, all_noop, all_groups, tot_gc, np.handles);
+    }
     if (is_lib) {
-        np.groups = all_groups;
+        np.stage_noop = all_noop;
+        np.groups     = all_groups;
     } else {
+        bs_mem_host_free(rt->mem, all_noop);
         bs_mem_host_free(rt->mem, all_groups);
     }
     rt->pipes[pkt->vrt_id] = np;
@@ -1368,7 +1543,7 @@ static const vk_host_rt_pipe_t *rt_prepare_trace_env(p_vk_rt_pipes_t *rt, const 
         return NULL;
     }
     const vk_host_rt_pipe_t *pipe = &rt->pipes[rt->cur_vrt_id];
-    if (!pipe->valid || pipe->cpso_slot == 0u || pipe->vft_slot == 0u) return NULL;
+    if (!pipe->valid || pipe->cpso_slot == 0u) return NULL;
     if (rt->d.quiesce)    rt->d.quiesce(rt->d.cb_ctx, VK_PASS_QUIESCE_ALL);
     if (rt->d.sync_ycbcr) rt->d.sync_ycbcr(rt->d.cb_ctx);
     p_vk_descriptors_sync_rt_tex_epoch(rt->d.desc);
@@ -1403,7 +1578,9 @@ static const vk_host_rt_pipe_t *rt_prepare_trace_env(p_vk_rt_pipes_t *rt, const 
             ents[s].kind = BS_TONGS_KIND_BUFFER;
         }
     }
-    uint64_t vft_h = p_vk_kit_pipe_resolve_vft(rt->d.pipes, pipe->vft_slot, pipe->vft_gen).raw;
+    uint64_t vft_h = (pipe->vft_slot != 0u)
+                         ? p_vk_kit_pipe_resolve_vft(rt->d.pipes, pipe->vft_slot, pipe->vft_gen).raw
+                         : 0ull;
     ents[8]  = (bs_tongs_entry_t){ BS_TONGS_KIND_BUFFER, base_off + 64u, env_buf.raw, (uint64_t)base_off + 256ull, VK_INT_RT_ENV_RING_BUF, rt->env_ring.buf_gen };
     ents[9]  = (bs_tongs_entry_t){ BS_TONGS_KIND_BUFFER, base_off + 72u, env_buf.raw, (uint64_t)base_off + 512ull, VK_INT_RT_ENV_RING_BUF, rt->env_ring.buf_gen };
     ents[10] = (bda_gpu != 0ull)
@@ -1413,7 +1590,9 @@ static const vk_host_rt_pipe_t *rt_prepare_trace_env(p_vk_rt_pipes_t *rt, const 
                    ? (bs_tongs_entry_t){ BS_TONGS_KIND_RAW_U64, base_off + 88u, 0ull, bl_gpu,  0u, 0u }
                    : (bs_tongs_entry_t){ BS_TONGS_KIND_BUFFER,  base_off + 88u, 0ull, 0ull,    0u, 0u };
     ents[12] = (bs_tongs_entry_t){ BS_TONGS_KIND_BINDLESS_TEX,   base_off + 96u,  0ull,  0ull, 0u, 0u };
-    ents[13] = (bs_tongs_entry_t){ BS_TONGS_KIND_VIS_FUNC_TABLE, base_off + 104u, vft_h, 0ull, pipe->vft_slot, pipe->vft_gen };
+    ents[13] = (pipe->vft_slot != 0u)
+                   ? (bs_tongs_entry_t){ BS_TONGS_KIND_VIS_FUNC_TABLE, base_off + 104u, vft_h, 0ull, pipe->vft_slot, pipe->vft_gen }
+                   : (bs_tongs_entry_t){ BS_TONGS_KIND_RAW_U64,        base_off + 104u, 0ull,  0ull, 0u, 0u };
     rt_fill_sbt_entry(rt->d.mm, rgen, base_off + 112u, &ents[14]);
     rt_fill_sbt_entry(rt->d.mm, miss, base_off + 120u, &ents[15]);
     rt_fill_sbt_entry(rt->d.mm, hit,  base_off + 128u, &ents[16]);
@@ -1444,7 +1623,7 @@ void p_vk_rt_pipes_trace_rays(p_vk_rt_pipes_t *rt, const vk_cmd_trace_rays_t *c,
     rt_set_buf_arg(rt, enc, 20u, rt->env_ring.ring.buf_id, base_off, VK_INT_RT_ENV_RING_BUF, rt->env_ring.buf_gen);
     int is_1d = (c->height == 1u && c->depth == 1u);
     uint32_t tg_x = is_1d ? ((c->width < 32u) ? c->width : 32u) : ((c->width < 8u) ? c->width : 8u);
-    uint32_t tg_y = is_1d ? 1u : ((c->height < 4u) ? c->height : 4u);
+    uint32_t tg_y = is_1d ? 1u : ((c->height < 8u) ? c->height : 8u);
     bs_core_dispatch_t dp = {
         pipe->cpso_slot, pipe->cpso_gen, c->width, c->height, c->depth,
         tg_x, tg_y, 1u | BS_CORE_DISPATCH_THREADS_BIT

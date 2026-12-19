@@ -18,7 +18,8 @@
 #define VK_PHYS_T1_END     P_VK_SLOT_TEX_T1_MAX
 #define VK_PHYS_T2_START   P_VK_SLOT_TEX_T2_BASE
 #define VK_PHYS_T2_END     P_VK_SLOT_TEX_T2_MAX
-#define VK_PHYS_SLOT_CAP   65536u
+#define VK_PHYS_SLOT_CAP      65536u
+#define VK_FB_STAGE_CACHE_CAP 16u
 
 struct p_vk_kit_image {
     p_vk_kit_image_deps_t d;
@@ -50,7 +51,9 @@ struct p_vk_kit_image {
     } stage3d[8];
     struct {
         uint32_t slot, gen, w, h, mips, layers, fmt, samples, tex_type;
-    } fb_stage[BS_CORE_MAX_COLOR_ATTS + 1u];
+        uint64_t last_use;
+    } fb_stage[VK_FB_STAGE_CACHE_CAP];
+    uint64_t fb_stage_seq;
 };
 
 int p_vk_kit_image_valid(uint32_t ps) {
@@ -499,47 +502,76 @@ int p_vk_kit_image_ensure_3d_stage(p_vk_kit_image_t *p, uint32_t idx,
     return 1;
 }
 
-int p_vk_kit_image_ensure_fb_stage(p_vk_kit_image_t *p, uint32_t idx,
+static int pp_slot_in_list(uint32_t slot, const uint32_t *excl, uint32_t excl_cnt) {
+    if (slot == 0u || !excl) return 0;
+    for (uint32_t i = 0u; i < excl_cnt; i++) {
+        if (excl[i] == slot) return 1;
+    }
+    return 0;
+}
+
+int p_vk_kit_image_ensure_fb_stage(p_vk_kit_image_t *p,
+                                   const uint32_t *excl_slots, uint32_t excl_cnt,
                                    uint32_t w, uint32_t h,
                                    uint32_t mips, uint32_t layers, uint32_t mtl_fmt,
                                    uint32_t samples, uint32_t tex_type,
                                    uint64_t retire_serial,
                                    uint32_t *out_slot, uint32_t *out_gen) {
-    if (!p || idx >= (BS_CORE_MAX_COLOR_ATTS + 1u) ||
-        !p->d.res_svc || !p->d.res_svc->vt || !p->d.res_svc->vt->create_tex ||
+    if (!p || !p->d.res_svc || !p->d.res_svc->vt || !p->d.res_svc->vt->create_tex ||
         w == 0u || h == 0u || mtl_fmt == 0u) {
         return 0;
     }
     uint32_t sc = samples ? samples : 1u;
     uint32_t ml = mips ? mips : 1u;
     uint32_t ly = layers ? layers : 1u;
-    if (p->fb_stage[idx].slot == 0u) {
+    for (uint32_t i = 0u; i < VK_FB_STAGE_CACHE_CAP; i++) {
+        if (p->fb_stage[i].slot == 0u || p->fb_stage[i].gen == 0u) continue;
+        if (pp_slot_in_list(p->fb_stage[i].slot, excl_slots, excl_cnt)) continue;
+        if (p->fb_stage[i].w == w && p->fb_stage[i].h == h &&
+            p->fb_stage[i].mips == ml && p->fb_stage[i].layers == ly &&
+            p->fb_stage[i].fmt == mtl_fmt && p->fb_stage[i].samples == sc &&
+            p->fb_stage[i].tex_type == tex_type) {
+            p->fb_stage[i].last_use = ++p->fb_stage_seq;
+            if (out_slot) *out_slot = p->fb_stage[i].slot;
+            if (out_gen)  *out_gen  = p->fb_stage[i].gen;
+            return 1;
+        }
+    }
+    uint32_t pick = VK_FB_STAGE_CACHE_CAP;
+    uint64_t best_use = UINT64_MAX;
+    for (uint32_t i = 0u; i < VK_FB_STAGE_CACHE_CAP; i++) {
+        if (p->fb_stage[i].slot == 0u) { pick = i; break; }
+        if (pp_slot_in_list(p->fb_stage[i].slot, excl_slots, excl_cnt)) continue;
+        if (p->fb_stage[i].last_use < best_use) {
+            best_use = p->fb_stage[i].last_use;
+            pick = i;
+        }
+    }
+    if (pick >= VK_FB_STAGE_CACHE_CAP) return 0;
+    uint32_t sl = p->fb_stage[pick].slot;
+    if (sl == 0u) {
         uint32_t g = 0u;
-        uint32_t sl = p_vk_kit_image_alloc(p, 1, 0u, retire_serial, &g);
+        sl = p_vk_kit_image_alloc(p, 1, 0u, retire_serial, &g);
         if (sl == 0u) return 0;
-        p->fb_stage[idx].slot = sl;
+        p->fb_stage[pick].slot = sl;
     }
-    if (p->fb_stage[idx].gen == 0u || p->fb_stage[idx].w != w || p->fb_stage[idx].h != h ||
-        p->fb_stage[idx].mips != ml || p->fb_stage[idx].layers != ly || p->fb_stage[idx].fmt != mtl_fmt ||
-        p->fb_stage[idx].samples != sc || p->fb_stage[idx].tex_type != tex_type) {
-        uint32_t sl = p->fb_stage[idx].slot;
-        uint32_t ng = p_vk_kit_image_next_gen(p, sl);
-        uint32_t uf = (1u | 2u) | ((tex_type & 0xFu) << 8) | ((ly & 0xFFFFu) << 16);
-        bs_core_texture_desc_t td = { sl, ng, w, h, mtl_fmt, ml, sc, uf };
-        bs_tex_id tid = p->d.res_svc->vt->create_tex(p->d.res_svc->res, &td);
-        if (!BS_TEX_ID_IS_VALID(tid)) return 0;
-        p_vk_kit_image_set_id(p, sl, ng, tid, retire_serial);
-        p->fb_stage[idx].gen      = ng;
-        p->fb_stage[idx].w        = w;
-        p->fb_stage[idx].h        = h;
-        p->fb_stage[idx].mips     = ml;
-        p->fb_stage[idx].layers   = ly;
-        p->fb_stage[idx].fmt      = mtl_fmt;
-        p->fb_stage[idx].samples  = sc;
-        p->fb_stage[idx].tex_type = tex_type;
-    }
-    if (out_slot) *out_slot = p->fb_stage[idx].slot;
-    if (out_gen)  *out_gen  = p->fb_stage[idx].gen;
+    uint32_t ng = p_vk_kit_image_next_gen(p, sl);
+    uint32_t uf = (1u | 2u) | ((tex_type & 0xFu) << 8) | ((ly & 0xFFFFu) << 16);
+    bs_core_texture_desc_t td = { sl, ng, w, h, mtl_fmt, ml, sc, uf };
+    bs_tex_id tid = p->d.res_svc->vt->create_tex(p->d.res_svc->res, &td);
+    if (!BS_TEX_ID_IS_VALID(tid)) return 0;
+    p_vk_kit_image_set_id(p, sl, ng, tid, retire_serial);
+    p->fb_stage[pick].gen      = ng;
+    p->fb_stage[pick].w        = w;
+    p->fb_stage[pick].h        = h;
+    p->fb_stage[pick].mips     = ml;
+    p->fb_stage[pick].layers   = ly;
+    p->fb_stage[pick].fmt      = mtl_fmt;
+    p->fb_stage[pick].samples  = sc;
+    p->fb_stage[pick].tex_type = tex_type;
+    p->fb_stage[pick].last_use = ++p->fb_stage_seq;
+    if (out_slot) *out_slot = sl;
+    if (out_gen)  *out_gen  = ng;
     return 1;
 }
 

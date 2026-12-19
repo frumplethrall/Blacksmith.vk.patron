@@ -1,0 +1,27 @@
+{
+  "schema": "blacksmith.source.v1",
+  "kind": "patron",
+  "id": "vk",
+  "name": "Blacksmith Vulkan 1.4 Patron",
+  "description": "Translates Vulkan 1.4 applications and games directly onto Apple Silicon Metal 4 with native SPIR-V lowering, ray tracing, and mesh shaders.",
+  "owner": "frumplethrall",
+  "repo": "frumplethrall/Blacksmith.vk.patron",
+  "homepage": "https://github.com/frumplethrall/Blacksmith.vk.patron",
+  "version": "0.2.0.0",
+  "abi_gen": 4,
+  "min_sdk_version": "0.4.0.0",
+  "provides": [
+    "driver.vk",
+    "guest.rpc.vk"
+  ],
+  "requires": [],
+  "assets": [
+    {
+      "role": "patron",
+      "filename": "vk.patron.zip",
+      "url": "https://github.com/frumplethrall/Blacksmith.vk.patron/releases/latest/download/vk.patron.zip",
+      "sha256": "",
+      "bytes": 0
+    }
+  ]
+}

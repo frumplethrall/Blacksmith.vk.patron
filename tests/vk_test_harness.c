@@ -4,8 +4,8 @@
  * for patrons/patron_vk real Metal 4 GPU suites. 100% bs_mem* memory operations.
  */
 #include "vk_test_harness.h"
-#include "bs_core_shader_contract.h"
-#include "bs_core_sync_contract.h"
+#include "bs_forge_shader_contract.h"
+#include "bs_forge_sync_contract.h"
 #include "bs_forge_frame_contract.h"
 
 #include <stdio.h>
@@ -422,15 +422,21 @@ void vk_test_create_compute_pso(vk_test_env_t *e, uint32_t pso_id,
 
 void vk_test_wait_idle(bs_core_t *core, uint32_t timeout_ms) {
     if (!core) return;
-    bs_core_sync_t *sync = bs_core_get_sync_lane(core);
-    if (sync) (void)bs_core_sync_get_contract_v1()->wait_idle(sync, timeout_ms);
+    struct bs_core_sync *sync = bs_core_get_sync_lane(core);
+    bs_forge_sync_contract_v1_t svt;
+    if (sync && bs_forge_sync_resolve_v1(&svt) == 0 && svt.wait_idle) {
+        (void)svt.wait_idle(sync, timeout_ms);
+    }
 }
 
 void vk_test_flush_pipelines(vk_test_env_t *e) {
     bs_forge_flush_async(e->forge);
     e->vk->flush_compiles(e->vk->ctx);
-    bs_core_shader_t *sh = bs_core_get_shader_lane(e->core);
-    if (sh) (void)bs_core_shader_get_contract_v1()->drain_compiled(sh);
+    struct bs_core_shader *sh = bs_core_get_shader_lane(e->core);
+    bs_forge_shader_contract_v1_t shvt;
+    if (sh && bs_forge_shader_resolve_v1(&shvt) == 0 && shvt.drain_compiled) {
+        (void)shvt.drain_compiled(sh);
+    }
 }
 
 void vk_test_commit_present(vk_test_env_t *e) {

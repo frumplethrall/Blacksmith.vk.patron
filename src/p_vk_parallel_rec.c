@@ -11,6 +11,7 @@
 #include "bs_bellows_lock.h"
 #include "bs_bellows_mem_ops.h"
 #include "bs_bellows_os.h"
+#include "bs_nibbler.h"
 #include "bs_smelter.h"
 #include "bs_forge_display_contract.h"
 #include "bs_forge_frame_contract.h"
@@ -164,6 +165,7 @@ static void pr_async_worker_main(void *arg) {
         bs_lock_unlock(&q->mtx);
         if (new_cnt == VK_ASYNC_Q_SLOTS - 1u) bs_waitword_wake_all(&q->space_ww);
 
+        uint64_t t0_w = bs_nibbler_station_begin(pr->d.nibbler);
         if (pr->d.lock_state) pr->d.lock_state(pr->d.cb_ctx);
         if (item.is_async_present) {
             if (pr->d.commit_frame) (void)pr->d.commit_frame(pr->d.cb_ctx, 0u, item.explicit_fn);
@@ -176,6 +178,8 @@ static void pr_async_worker_main(void *arg) {
             if (pr->d.set_async_uma_override) pr->d.set_async_uma_override(pr->d.cb_ctx, NULL, 0u, 0u);
         }
         if (pr->d.unlock_state) pr->d.unlock_state(pr->d.cb_ctx);
+        bs_nibbler_station_end(pr->d.nibbler, "subsys.vk", "vk_worker_exec", 4000u, t0_w,
+                               item.vk_kind, item.in_len, __func__);
         bs_mem_host_free(NULL, item.heap_body);
         bs_mem_host_free(NULL, item.uma_copy);
 
@@ -294,10 +298,15 @@ static int pr_async_enqueue_locked(vk_parallel_rec_t *pr, uint32_t vk_kind,
             uma_len = uref.length;
         }
     }
-    while (q->count >= VK_ASYNC_Q_SLOTS && !q->stop) {
-        bs_lock_unlock(&q->mtx);
-        (void)bs_waitword_wait(&q->space_ww, pr_space_pred, q, BS_FUTEX_INFINITE);
-        bs_lock_lock(&q->mtx);
+    if (q->count >= VK_ASYNC_Q_SLOTS && !q->stop) {
+        uint64_t t0_sp = bs_nibbler_station_begin(pr->d.nibbler);
+        while (q->count >= VK_ASYNC_Q_SLOTS && !q->stop) {
+            bs_lock_unlock(&q->mtx);
+            (void)bs_waitword_wait(&q->space_ww, pr_space_pred, q, BS_FUTEX_INFINITE);
+            bs_lock_lock(&q->mtx);
+        }
+        bs_nibbler_station_end(pr->d.nibbler, "subsys.vk", "vk_async_q_full", 1000u, t0_sp,
+                               vk_kind, in_len, __func__);
     }
     if (q->stop) {
         bs_mem_host_free(NULL, heap);
@@ -381,7 +390,10 @@ void vk_parallel_rec_drain_async(vk_parallel_rec_t *pr) {
     vk_async_q_t *q = &pr->async_q;
     if (__builtin_expect(__atomic_load_n(&q->active_flag, __ATOMIC_ACQUIRE) == 0u, 1)) return;
     if (!q->sync_ready) return;
+    uint64_t t0_d = bs_nibbler_station_begin(pr->d.nibbler);
     (void)bs_waitword_wait(&q->drain_ww, pr_drain_pred, q, BS_FUTEX_INFINITE);
+    bs_nibbler_station_end(pr->d.nibbler, "subsys.vk", "vk_async_sync_drain", 2000u, t0_d,
+                           0u, 1u, __func__);
 }
 
 static int pr_mem_ctrl_requires_sync(const void *in_body, uint32_t in_len) {
@@ -476,10 +488,15 @@ int vk_parallel_rec_begin_sync_op(vk_parallel_rec_t *pr) {
     vk_async_q_t *q = &pr->async_q;
     if (q->sync_ready && q->enabled && !q->stop) {
         bs_lock_lock(&q->mtx);
-        while (q->count > 0u || q->worker_busy) {
-            bs_lock_unlock(&q->mtx);
-            (void)bs_waitword_wait(&q->drain_ww, pr_drain_pred, q, BS_FUTEX_INFINITE);
-            bs_lock_lock(&q->mtx);
+        if (q->count > 0u || q->worker_busy) {
+            uint64_t t0_d = bs_nibbler_station_begin(pr->d.nibbler);
+            while (q->count > 0u || q->worker_busy) {
+                bs_lock_unlock(&q->mtx);
+                (void)bs_waitword_wait(&q->drain_ww, pr_drain_pred, q, BS_FUTEX_INFINITE);
+                bs_lock_lock(&q->mtx);
+            }
+            bs_nibbler_station_end(pr->d.nibbler, "subsys.vk", "vk_async_sync_drain", 2000u, t0_d,
+                                   q->sync_busy, 0u, __func__);
         }
         q->sync_busy++;
         bs_lock_unlock(&q->mtx);

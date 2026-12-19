@@ -154,7 +154,7 @@ def find_vk_xml() -> str | None:
     ))
     here = os.path.dirname(os.path.abspath(__file__))
     cands.append(os.path.abspath(os.path.join(here, "..", "..", "..", "tools", "vk-gl-cts", "external", "vulkan-docs", "src", "xml", "vk.xml")))
-    cands.append(os.path.abspath(os.path.join(here, "..", "..", "..", "downloads", "fex-2611.1", "External", "Vulkan-Headers", "registry", "vk.xml")))
+    cands.append(os.path.abspath(os.path.join(here, "..", "..", "..", "deps", "fex-2611.1", "External", "Vulkan-Headers", "registry", "vk.xml")))
     for p in cands:
         if os.path.isfile(p):
             return p

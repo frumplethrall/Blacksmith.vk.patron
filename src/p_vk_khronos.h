@@ -19,6 +19,8 @@ extern "C" {
 
 struct p_vk_service_v1;
 struct p_vk_khronos_bridge_v1;
+struct p_vk_rpc;
+struct bs_forge_resource_service_v1;
 struct bs_forge_sync_service_v1;
 struct bs_forge_window_service_v1;
 struct bs_nibbler;
@@ -26,20 +28,21 @@ struct bs_nibbler;
 typedef struct p_vk_khronos p_vk_khronos_t;
 
 typedef struct p_vk_khronos_deps {
-    struct p_vk_service_v1                  *vk_svc;
-    const struct bs_forge_sync_service_v1   *sync_svc;
-    const struct bs_forge_window_service_v1 *win_svc;
-    struct bs_nibbler                       *nibbler;
+    struct p_vk_service_v1                      *vk_svc;
+    struct p_vk_rpc                             *rpc;
+    const struct bs_forge_resource_service_v1   *res_svc;
+    const struct bs_forge_sync_service_v1       *sync_svc;
+    const struct bs_forge_window_service_v1     *win_svc;
+    struct bs_nibbler                           *nibbler;
 } p_vk_khronos_deps_t;
 
 p_vk_khronos_t *p_vk_khronos_create(const p_vk_khronos_deps_t *deps);
 void            p_vk_khronos_destroy(p_vk_khronos_t *kh);
-void            p_vk_khronos_note_external_uma(p_vk_khronos_t *kh,
-                                               const uint8_t *base, uint32_t byte_len);
 void            p_vk_khronos_set_factory(p_vk_khronos_t *kh,
                                          const void *factory_v1_or_null);
 int             p_vk_khronos_get_bridge(p_vk_khronos_t *kh,
                                         struct p_vk_khronos_bridge_v1 *out_bridge);
+int             p_vk_khronos_has_borrowed_client(const p_vk_khronos_t *kh);
 
 #ifdef __cplusplus
 }

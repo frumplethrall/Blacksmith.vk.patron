@@ -1,0 +1,51 @@
+name: Build, Audit & Release vk.patron
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "README.md"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch latest Blacksmith SDK
+        run: |
+          mkdir -p "$RUNNER_TEMP/sdk"
+          SDK_JSON="$RUNNER_TEMP/sdk-source.json"
+          curl -fsSL "https://github.com/frumplethrall/Blacksmith.sdk/releases/latest/download/blacksmith-source.json" -o "$SDK_JSON"
+          SDK_URL=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["assets"][0]["url"])' "$SDK_JSON")
+          SDK_SHA=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["assets"][0]["sha256"])' "$SDK_JSON")
+          curl -fsSL "$SDK_URL" -o "$RUNNER_TEMP/Blacksmith-SDK.tar.gz"
+          echo "${SDK_SHA}  $RUNNER_TEMP/Blacksmith-SDK.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/Blacksmith-SDK.tar.gz" -C "$RUNNER_TEMP/sdk"
+
+      - name: Build, audit & package release
+        run: |
+          make BLACKSMITH_SDK="$RUNNER_TEMP/sdk" RELEASE_DIR="$RUNNER_TEMP/out" audit release
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER=$(python3 -c 'import json; print(json.load(open("blacksmith-source.json"))["version"])')
+          TAG="v${VER}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber \
+              build/release/vk.patron.zip \
+              build/release/blacksmith-source.json
+          else
+            gh release create "$TAG" --latest \
+              --title "Blacksmith Vulkan 1.4 Patron ${TAG}" \
+              --notes "Automated arm64 Metal 4 release build of vk.patron ${VER} with SHA-256 verified blacksmith-source.json." \
+              build/release/vk.patron.zip \
+              build/release/blacksmith-source.json
+          fi

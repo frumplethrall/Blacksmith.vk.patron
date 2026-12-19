@@ -1602,6 +1602,8 @@ int p_vk_stage_runner_run_rt_stage(const p_vk_stage_runner_env_t *env, const vk_
     req.bind_map_count  = r->bind_map_count;
     req.bind_map        = (r->bind_map_count > 0u) ? r->bind_map : NULL;
     req.argbuf_set_mask = r->argbuf_set_mask;
+    req.rt_ctx_need_mask = r->rt_ctx_need_mask;
+    req.rt_pipe_hints    = r->rt_pipe_hints;
     if (req.spec_count > 0u) {
         (void)bs_mem_copy(env->mem, req.specs, sizeof(req.specs),
                           r->specs, (uint64_t)req.spec_count * sizeof(req.specs[0]));
@@ -1616,6 +1618,21 @@ int p_vk_stage_runner_run_rt_stage(const p_vk_stage_runner_env_t *env, const vk_
         stage_capture_bundle_stage(env, &req, 1);
         bs_nibbler_fault(env->nibbler, "subsys.vk", BS_NIB_LEVEL_ERROR, "shader_compile_fail", __func__,
                          r->mod_id, r->stage, BS_NIB_FMT_U32, "words", wc);
+    }
+    stage_free_buf(env, air);
+    return rc;
+}
+
+int p_vk_stage_runner_run_rt_mono(const p_vk_stage_runner_env_t *env, const p_vk_kit_spirv_rt_mono_req_t *req,
+                                  uint32_t lib_slot, uint32_t lib_gen) {
+    if (!env || !req || !req->stages || req->stage_count == 0u) return BS_FORGE_ERR_INVALID;
+    const uint32_t kAirCap = 16u * 1024u * 1024u;
+    uint8_t *air = stage_alloc_buf(env, kAirCap);
+    if (!air) return BS_FORGE_ERR_NOMEM;
+    bs_smelter_artifact_t art = {0};
+    int rc = BS_FORGE_ERR_INVALID;
+    if (p_vk_kit_spirv_compile_rt_mono(env->dair, req, air, kAirCap, &art) == BS_SMELTER_OK && art.byte_len > 0u) {
+        rc = p_vk_stage_runner_emit_air_lib(env, lib_slot, lib_gen, air, art.byte_len);
     }
     stage_free_buf(env, air);
     return rc;
@@ -1734,55 +1751,35 @@ int p_vk_stage_runner_run_clear_pipe(const p_vk_stage_runner_env_t *env, const v
 
 int p_vk_stage_runner_run_standin_pipe(const p_vk_stage_runner_env_t *env, const vk_standin_pso_job_t *j) {
     if (!env || !j) return BS_FORGE_ERR_INVALID;
+    uint32_t cfmt = j->depth_only ? 0u : (j->color_format ? j->color_format : BS_CORE_FMT_BGRA8_UNORM);
+    uint32_t scnt = j->sample_count ? j->sample_count : 1u;
     if (j->is_mesh) {
-        if (j->compile_lib) {
-            (void)p_vk_stage_runner_emit_util_lib(env, BS_SMELTER_UTIL_STANDIN_MESH, VK_INT_MESH_STANDIN_LIB_SLOT, 0u, 1);
-        }
+        if (j->compile_lib) (void)p_vk_stage_runner_emit_util_lib(env, BS_SMELTER_UTIL_STANDIN_MESH, VK_INT_MESH_STANDIN_LIB_SLOT, 0u, 1);
         bs_core_mesh_pso_desc_t mpso = {0};
-        mpso.slot              = j->pso_slot;
-        mpso.gen               = j->pso_gen;
-        mpso.obj_lib_slot      = VK_INT_MESH_STANDIN_LIB_SLOT;
-        mpso.obj_lib_gen       = 1u;
-        mpso.mesh_lib_slot     = VK_INT_MESH_STANDIN_LIB_SLOT;
-        mpso.mesh_lib_gen      = 1u;
-        mpso.fs_lib_slot       = VK_INT_MESH_STANDIN_LIB_SLOT;
-        mpso.fs_lib_gen        = 1u;
+        mpso.slot = j->pso_slot; mpso.gen = j->pso_gen;
+        mpso.obj_lib_slot = mpso.mesh_lib_slot = mpso.fs_lib_slot = VK_INT_MESH_STANDIN_LIB_SLOT;
+        mpso.obj_lib_gen  = mpso.mesh_lib_gen  = mpso.fs_lib_gen  = 1u;
         snprintf(mpso.obj_entry,  sizeof(mpso.obj_entry),  "%s", "obj_standin");
         snprintf(mpso.mesh_entry, sizeof(mpso.mesh_entry), "%s", "mesh_standin");
         snprintf(mpso.fs_entry,   sizeof(mpso.fs_entry),   "%s", "fs_standin");
-        mpso.payload_bytes     = 64u;
-        mpso.max_obj_threads   = 32u;
-        mpso.max_mesh_threads  = 32u;
-        mpso.max_mesh_grid_tgs = 64u;
-        mpso.color_format      = j->depth_only ? 0u : (j->color_format ? j->color_format : BS_CORE_FMT_BGRA8_UNORM);
-        mpso.sample_count      = j->sample_count ? j->sample_count : 1u;
-        mpso.color_write_mask  = 0x10u;
+        mpso.payload_bytes = 64u; mpso.max_obj_threads = 32u; mpso.max_mesh_threads = 32u; mpso.max_mesh_grid_tgs = 64u;
+        mpso.color_format = cfmt; mpso.sample_count = scnt; mpso.color_write_mask = 0x10u;
         if (!j->depth_only && j->extra_color_count > 0u) {
             mpso.extra_color_count = j->extra_color_count;
             for (uint32_t ei = 0u; ei < j->extra_color_count && ei < BS_CORE_MAX_COLOR_ATTS - 1u; ei++) {
-                mpso.extra_color_formats[ei] = j->extra_color_formats[ei];
-                mpso.extra_write_mask[ei]    = 0x10u;
+                mpso.extra_color_formats[ei] = j->extra_color_formats[ei]; mpso.extra_write_mask[ei] = 0x10u;
             }
         }
         return hal_install_mesh_pso(env, &mpso);
     }
-    if (j->compile_lib) {
-        (void)p_vk_stage_runner_emit_util_lib(env, BS_SMELTER_UTIL_STANDIN_GFX, VK_INT_STANDIN_LIB_SLOT, 0u, 1);
-    }
-    bs_core_pso_desc_t pso;
-    (void)bs_mem_zero(env->mem, &pso, sizeof(pso));
-    pso.slot             = j->pso_slot;
-    pso.gen              = j->pso_gen;
-    pso.lib_slot         = VK_INT_STANDIN_LIB_SLOT;
-    pso.lib_gen          = 1u;
-    pso.color_format     = j->depth_only ? 0u : (j->color_format ? j->color_format : BS_CORE_FMT_BGRA8_UNORM);
-    pso.sample_count     = j->sample_count ? j->sample_count : 1u;
-    pso.color_write_mask = 0x10u;
+    if (j->compile_lib) (void)p_vk_stage_runner_emit_util_lib(env, BS_SMELTER_UTIL_STANDIN_GFX, VK_INT_STANDIN_LIB_SLOT, 0u, 1);
+    bs_core_pso_desc_t pso = {0};
+    pso.slot = j->pso_slot; pso.gen = j->pso_gen; pso.lib_slot = VK_INT_STANDIN_LIB_SLOT; pso.lib_gen = 1u;
+    pso.color_format = cfmt; pso.sample_count = scnt; pso.color_write_mask = 0x10u;
     if (!j->depth_only && j->extra_color_count > 0u) {
         pso.extra_color_count = j->extra_color_count;
         for (uint32_t ei = 0u; ei < j->extra_color_count && ei < BS_CORE_MAX_COLOR_ATTS - 1u; ei++) {
-            pso.extra_color_formats[ei] = j->extra_color_formats[ei];
-            pso.extra_write_mask[ei]    = 0x10u;
+            pso.extra_color_formats[ei] = j->extra_color_formats[ei]; pso.extra_write_mask[ei] = 0x10u;
         }
     }
     snprintf(pso.vs_entry, sizeof(pso.vs_entry), "%s", "vs_standin");

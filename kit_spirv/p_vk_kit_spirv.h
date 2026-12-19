@@ -149,6 +149,39 @@ enum p_vk_logic_fmt {
     P_VK_LOGIC_FMT_SINT32     = 15u,
 };
 
+/* Pipeline-aware RT stage RtCtx demand bits (0 in stage_req -> conservative P_VK_RT_CTX_NEED_ALL). */
+#define P_VK_RT_CTX_NEED_PRIM_ID      (1u << 0)
+#define P_VK_RT_CTX_NEED_GEOM_ID      (1u << 1)
+#define P_VK_RT_CTX_NEED_INST_ID      (1u << 2)
+#define P_VK_RT_CTX_NEED_CUSTOM_IDX   (1u << 3)
+#define P_VK_RT_CTX_NEED_OBJ_RAY      (1u << 4)
+#define P_VK_RT_CTX_NEED_OBJ_TO_WORLD (1u << 5)
+#define P_VK_RT_CTX_NEED_WORLD_TO_OBJ (1u << 6)
+#define P_VK_RT_CTX_NEED_HIT_KIND     (1u << 7)
+#define P_VK_RT_CTX_NEED_BARY         (1u << 8)
+#define P_VK_RT_CTX_NEED_PRIM_DATA    (1u << 9)
+#define P_VK_RT_CTX_NEED_SBT_REC      (1u << 10)
+#define P_VK_RT_CTX_NEED_RAY_TMAX     (1u << 11)
+#define P_VK_RT_CTX_NEED_ALL          0x0FFFu
+#define P_VK_RT_CTX_NEED_KNOWN        (1u << 31) /* Explicit scanned mask (distinguishes 0-need from unset 0) */
+
+/* Pipeline-aware RT lowering hints (0 = conservative legacy behavior). */
+#define P_VK_RT_PIPE_HINT_NO_RINT       (1u << 0) /* 0 intersection stages in pipeline */
+#define P_VK_RT_PIPE_HINT_NO_RAHIT      (1u << 1) /* 0 any-hit stages in pipeline */
+#define P_VK_RT_PIPE_HINT_NO_LIVE_RMISS (1u << 2) /* all miss stages are proven no-ops or absent */
+#define P_VK_RT_PIPE_HINT_NO_AABB_GEOM  (1u << 3) /* caller guarantees TLAS contains no AABBs */
+
+typedef struct p_vk_kit_spirv_rt_stage_info {
+    uint32_t ctx_need_mask; /* Bitwise OR of P_VK_RT_CTX_NEED_* read by this stage */
+    uint8_t  is_noop;       /* 1 = matched entry point body is pure return (no ops/side effects) */
+    uint8_t  has_trace;     /* 1 = invokes OpTraceRayKHR or OpExecuteCallableKHR */
+    uint8_t  pad_[2];
+} p_vk_kit_spirv_rt_stage_info_t;
+
+int p_vk_kit_spirv_scan_rt_stage(const uint32_t *words, uint32_t word_count,
+                                 uint32_t stage, const char *spv_entry_or_null,
+                                 p_vk_kit_spirv_rt_stage_info_t *out);
+
 typedef struct p_vk_kit_spirv_stage_req {
     const uint32_t                *words;
     uint32_t                       word_count;
@@ -170,6 +203,8 @@ typedef struct p_vk_kit_spirv_stage_req {
     uint8_t                        fs_att_logic_fmt[8]; /* enum p_vk_logic_fmt per color attachment 0..7 */
     uint8_t                        logic_op_enable;     /* 1 = lower VkLogicOp via Metal [[color(N)]] */
     uint8_t                        logic_op;            /* raw VkLogicOp (0..15) */
+    uint32_t                       rt_ctx_need_mask;    /* 0 -> P_VK_RT_CTX_NEED_ALL */
+    uint32_t                       rt_pipe_hints;       /* P_VK_RT_PIPE_HINT_* */
     uint32_t                       spec_count;
     p_vk_kit_spirv_spec_const_t        specs[P_VK_BIND_MAX_SPECS];
     const p_vk_kit_spirv_pull_vtx_t   *pull_vtx;
@@ -326,6 +361,35 @@ int p_vk_kit_spirv_compile_gs_air(p_vk_kit_spirv_ctx_t *ctx,
                                 uint8_t *out_obj_air, uint32_t obj_cap,
                                 uint8_t *out_mesh_air, uint32_t mesh_cap,
                                 p_vk_kit_spirv_gs_artifact_t *out_art);
+
+#define P_VK_KIT_SPIRV_MAX_RT_MONO_STAGES 32u
+
+typedef struct p_vk_kit_spirv_rt_mono_stage {
+    const uint32_t                *words;
+    uint32_t                       word_count;
+    uint32_t                       stage;           /* BS_SMELTER_STAGE_RGEN..BS_SMELTER_STAGE_RINT */
+    uint32_t                       robust_flags;    /* BS_SMELTER_ROBUST_* */
+    uint32_t                       spec_count;
+    p_vk_kit_spirv_spec_const_t    specs[P_VK_BIND_MAX_SPECS];
+    const char                    *spv_entry_name;  /* Optional SPIR-V OpEntryPoint name */
+} p_vk_kit_spirv_rt_mono_stage_t;
+
+typedef struct p_vk_kit_spirv_rt_mono_req {
+    uint32_t                              stage_count; /* 1..P_VK_KIT_SPIRV_MAX_RT_MONO_STAGES */
+    const p_vk_kit_spirv_rt_mono_stage_t *stages;      /* Indexed by pipeline / SBT stage index */
+    uint32_t                              argbuf_set_mask;
+    uint32_t                              bind_map_count;
+    const p_vk_kit_spirv_bind_entry_t    *bind_map;
+    uint32_t                              rt_ctx_need_mask; /* P_VK_RT_CTX_NEED_* | P_VK_RT_CTX_NEED_KNOWN */
+    uint32_t                              rt_pipe_hints;    /* P_VK_RT_PIPE_HINT_* */
+    const char                           *entry_name;       /* Optional Metal entry name (NULL/"" -> "rt_mono_vk") */
+} p_vk_kit_spirv_rt_mono_req_t;
+
+/* Compile a recursion-depth<=1 Vulkan RT pipeline into a single zero-VFT Metal 4 compute kernel. */
+int p_vk_kit_spirv_compile_rt_mono(p_vk_kit_spirv_ctx_t *ctx,
+                                   const p_vk_kit_spirv_rt_mono_req_t *req,
+                                   uint8_t *out_air, uint32_t out_cap,
+                                   bs_smelter_artifact_t *out_art);
 
 /* Binary replay bundle (.dairreq) codec & replayer (pure buffer API — zero file I/O). */
 #define P_VK_KIT_SPIRV_BUNDLE_KIND_STAGE    1u
