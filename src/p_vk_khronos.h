@@ -23,6 +23,7 @@ struct p_vk_rpc;
 struct bs_forge_resource_service_v1;
 struct bs_forge_sync_service_v1;
 struct bs_forge_window_service_v1;
+struct bs_forge_config_service_v1;
 struct bs_nibbler;
 
 typedef struct p_vk_khronos p_vk_khronos_t;
@@ -33,6 +34,7 @@ typedef struct p_vk_khronos_deps {
     const struct bs_forge_resource_service_v1   *res_svc;
     const struct bs_forge_sync_service_v1       *sync_svc;
     const struct bs_forge_window_service_v1     *win_svc;
+    const struct bs_forge_config_service_v1     *config_svc;
     struct bs_nibbler                           *nibbler;
 } p_vk_khronos_deps_t;
 

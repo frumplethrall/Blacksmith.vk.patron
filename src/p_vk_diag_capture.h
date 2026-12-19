@@ -50,6 +50,7 @@ typedef struct vk_diag_capture_deps {
     const p_vk_rt_pipes_t       *rt;
     const char             *cap_dir;
     const char             *fallback_data_dir;
+    const char             *fallback_logs_dir;
     uint32_t                target_flip;
     uint32_t                inspect_flip;
     int                     enable_gputrace;

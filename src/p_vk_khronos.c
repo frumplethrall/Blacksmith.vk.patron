@@ -12,6 +12,7 @@
 #include "bs_bellows_lock.h"
 #include "bs_bellows_mem_ops.h"
 #include "bs_bellows_os.h"
+#include "bs_forge_config_contract.h"
 #include "bs_forge_resource_contract.h"
 #include "bs_forge_runtime_contract.h"
 #include "bs_forge_sync_contract.h"
@@ -184,23 +185,6 @@ static int kh_join_path(char *out, size_t cap, const char *dir, const char *rel)
     return 1;
 }
 
-static int kh_resolve_app_data_dir(char *out, size_t cap) {
-    const char *env_ad = bs_forge_env_path("BLACKSMITH_APP_DATA_DIR");
-    if (env_ad && env_ad[0]) {
-        size_t n = strlen(env_ad);
-        if (n + 1u <= cap) {
-            (void)bs_mem_copy(NULL, out, cap, env_ad, n);
-            out[n] = '\0';
-            return 1;
-        }
-    }
-    const char *home = bs_os_getenv("HOME");
-    if (home && home[0]) {
-        return kh_join_path(out, cap, home, "Library/Application Support/Blacksmith");
-    }
-    return 0;
-}
-
 static const bs_vk_khronos_factory_v1_t *kh_ensure_factory_locked(p_vk_khronos_t *kh) {
     if (kh_factory_valid(kh->injected_factory)) return kh->injected_factory;
     if (kh_factory_valid(kh->dl_factory)) return kh->dl_factory;
@@ -218,15 +202,15 @@ static const bs_vk_khronos_factory_v1_t *kh_ensure_factory_locked(p_vk_khronos_t
         const bs_vk_khronos_factory_v1_t *fac = kh_try_load_path(kh, kRelPaths[i]);
         if (fac) return fac;
     }
-    char app_data[512];
-    if (kh_resolve_app_data_dir(app_data, sizeof(app_data))) {
-        static const char *const kAppSub[] = {
-            "Runtime/bin/blacksmith_vk_khronos.bsmith",
-            "SDK/lib/blacksmith_vk_khronos.bsmith",
+    if (kh->d.config_svc && kh->d.config_svc->vt && kh->d.config_svc->vt->get_dir) {
+        static const struct { bs_config_dir_kind_t kind; const char *sub; } kCfgSub[2] = {
+            { BS_CONFIG_DIR_FORGE, "bin/blacksmith_vk_khronos.bsmith" },
+            { BS_CONFIG_DIR_SDK,   "lib/blacksmith_vk_khronos.bsmith" },
         };
         char cand[640];
-        for (size_t i = 0u; i < sizeof(kAppSub) / sizeof(kAppSub[0]); i++) {
-            if (kh_join_path(cand, sizeof(cand), app_data, kAppSub[i])) {
+        for (size_t i = 0u; i < 2u; i++) {
+            const char *base = kh->d.config_svc->vt->get_dir(kh->d.config_svc->ctx, kCfgSub[i].kind);
+            if (base && base[0] && kh_join_path(cand, sizeof(cand), base, kCfgSub[i].sub)) {
                 const bs_vk_khronos_factory_v1_t *fac = kh_try_load_path(kh, cand);
                 if (fac) return fac;
             }

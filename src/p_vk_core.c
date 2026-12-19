@@ -17,6 +17,7 @@
 #include "bs_forge_resource_contract.h"
 #include "bs_forge_shader_contract.h"
 #include "bs_forge_sync_contract.h"
+#include "bs_forge_config_contract.h"
 #include "bs_forge_temper_contract.h"
 #include "bs_forge_window_contract.h"
 #include "bs_smelter.h"
@@ -104,6 +105,7 @@ typedef struct vk_subsys_ctx {
     const bs_forge_frame_service_v1_t    *frame_svc;
     const bs_forge_window_service_v1_t   *win_svc;
     const bs_forge_temper_service_v1_t   *temper_svc;
+    const bs_forge_config_service_v1_t   *config_svc;
     bs_display_metrics_t                  live_disp_metrics;
     struct bs_core_cmd                   *core_cmd;
     bs_nibbler_t                         *nibbler;
@@ -762,6 +764,7 @@ static int vk_init_core_and_engines(vk_subsys_ctx_t *s) {
     s->pso_svc     = bs_forge_lookup_pso_v1(&s->svc);
     s->frame_svc   = bs_forge_lookup_frame_v1(&s->svc);
     s->win_svc     = bs_forge_lookup_window_v1(&s->svc); s->temper_svc = bs_forge_lookup_temper_v1(&s->svc);
+    s->config_svc  = bs_forge_lookup_config_v1(&s->svc);
     s->core_cmd    = s->frame_svc ? s->frame_svc->cmd : NULL;
     if (s->res_svc && s->res_svc->vt->get_caps) {
         bs_core_caps_t cc;
@@ -903,9 +906,11 @@ static int vk_init_exec_pipeline(vk_subsys_ctx_t *s) {
     };
     s->rt_mgr = p_vk_rt_pipes_create(&rtdeps);
     if (!s->liveness || !s->analysis || !s->pfx_takeover || !s->hazards || !s->rt_mgr) return BS_FORGE_ERR_NOMEM;
+    const char *cfg_logs = (s->config_svc && s->config_svc->vt && s->config_svc->vt->get_dir)
+                               ? s->config_svc->vt->get_dir(s->config_svc->ctx, BS_CONFIG_DIR_LOGS) : NULL;
     vk_diag_capture_deps_t dcdeps = {
         &s->frame, s->core_cmd, s->primary_enc, s->disp_svc, s->mm, s->nibbler, s->rg, s->tex, s->desc, s->comp, s->rt_mgr,
-        s->cfg.cap_dir, bs_forge_env_path("BS_DATA_DIR"), s->cfg.cap_target_flip, s->cfg.inspect_flip,
+        s->cfg.cap_dir, bs_forge_env_path("BS_DATA_DIR"), cfg_logs, s->cfg.cap_target_flip, s->cfg.inspect_flip,
         s->cfg.enable_gputrace, NULL, 0u, 0u, 0u, vk_diag_flush_for_probe_cb, s
     };
     s->diag = vk_diag_capture_create(&dcdeps);
@@ -991,7 +996,7 @@ static int vk_init(const bs_forge_services_v1_t *svc, void **out_ctx) {
     if (rc == BS_FORGE_OK) {
         p_vk_rpc_deps_t rpcdeps = { &s->pub_svc, &s->frame, s->core_cmd };
         s->rpc = p_vk_rpc_create(&rpcdeps);
-        p_vk_khronos_deps_t khdeps = { &s->pub_svc, s->rpc, s->res_svc, s->sync_svc, s->win_svc, s->nibbler };
+        p_vk_khronos_deps_t khdeps = { &s->pub_svc, s->rpc, s->res_svc, s->sync_svc, s->win_svc, s->config_svc, s->nibbler };
         s->khronos = s->rpc ? p_vk_khronos_create(&khdeps) : NULL;
         if (!s->khronos) rc = BS_FORGE_ERR_NOMEM;
     }

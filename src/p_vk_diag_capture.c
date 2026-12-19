@@ -1155,6 +1155,13 @@ static int diag_resolve_cap_dir(vk_diag_capture_t *dc, const vk_diag_capture_dep
         diag_copy_trimmed(dc->cap_dir, sizeof(dc->cap_dir), data_dir, "/Nibbler");
         return 1;
     }
+    const char *logs_dir = (deps && deps->fallback_logs_dir && deps->fallback_logs_dir[0] != '\0')
+                               ? deps->fallback_logs_dir
+                               : bs_forge_env_path("BLACKSMITH_LOGS_DIR");
+    if (logs_dir && logs_dir[0] != '\0') {
+        diag_copy_trimmed(dc->cap_dir, sizeof(dc->cap_dir), logs_dir, "/Nibbler");
+        return 1;
+    }
     char cwd[480];
     if (bs_os_getcwd(cwd, sizeof(cwd)) == 0 && cwd[0] != '\0' && bs_os_path_writable(cwd)) {
         diag_copy_trimmed(dc->cap_dir, sizeof(dc->cap_dir), cwd, "/Blacksmith/Nibbler");
