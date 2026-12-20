@@ -1,0 +1,9 @@
+# Blacksmith Patron Self-Test Profile — Vulkan 1.4 Patron
+schema = 1
+name = Vulkan 1.4 Patron
+kind = graphics
+capability = selftest.gfx.vk
+requires =
+stage_ms = 2600
+show_huds = 1
+description = Compiles SPIR-V through Smelter to Metal 4 and draws a rotating RGB triangle.

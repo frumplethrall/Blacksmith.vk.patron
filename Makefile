@@ -90,6 +90,7 @@ VK_C_SRCS := \
 	src/p_vk_rpc.c \
 	src/p_vk_rt_pipes.c \
 	src/p_vk_rt_serial.c \
+	src/p_vk_selftest.c \
 	src/p_vk_shader_sched.c \
 	src/p_vk_slot_lru.c \
 	src/p_vk_stage_runner.c \
@@ -139,7 +140,7 @@ $(BUNDLE_BIN): $(VK_OBJS) $(ENTRY_OBJ) $(LIB_KIT) $(BS_SDK_HOST_LIB_MK) | $(BUIL
 	"$(BS_SDK_PACK)" --name "$(PATRON_NAME)" --bin "$(OBJ)/vk.bin" --out "$(BUNDLE)" \
 		--title "$(PATRON_TITLE)" --version "$(PATRON_VERSION)" \
 		--min-sdk "$(BS_SDK_VERSION)" \
-		--provides "$(PATRON_PROVIDES)"
+		--provides "$(PATRON_PROVIDES)" --test vk.test
 	@rm -f "$(OBJ)/vk.bin"
 
 audit: all

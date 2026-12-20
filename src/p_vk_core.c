@@ -51,6 +51,7 @@ _Static_assert(BS_ANVIL_MAX_SLOTS > P_VK_SLOT_TEX_T2_MAX, "anvil must cover Tier
 #include "p_vk_ext_ops.h"
 #include "p_vk_rpc.h"
 #include "p_vk_khronos.h"
+#include "p_vk_selftest.h"
 #include "bs_abi_guest_rpc.h"
 
 _Static_assert(VK_WIRE_MAX_COLOR_ATTS == BS_CORE_MAX_COLOR_ATTS, "VK_WIRE_MAX_COLOR_ATTS must match BS_CORE_MAX_COLOR_ATTS");
@@ -209,6 +210,7 @@ typedef struct vk_subsys_ctx {
     vk_diag_capture_t *diag;
     p_vk_rpc_t        *rpc;
     p_vk_khronos_t    *khronos;
+    p_vk_selftest_t    selftest;
 } vk_subsys_ctx_t;
 
 static inline struct bs_core_cmd_enc *vk_cur_enc(vk_subsys_ctx_t *s) {
@@ -1009,6 +1011,7 @@ static int vk_init(const bs_forge_services_v1_t *svc, void **out_ctx) {
               BS_CAP_VERSION(1u, 4u, 0u), BS_CAP_PRIO_BUILTIN, BS_GUEST_RPC_ABI_V1, 0u, (void *)(uintptr_t)p_vk_rpc_service(s->rpc) },
         };
         for (uint32_t i = 0u; i < 2u; i++) (void)svc->register_capability(svc->host_ctx, svc->self_service_id, &caps[i]);
+        p_vk_selftest_register(&s->selftest, svc, &s->pub_svc, s->shader_svc);
     }
     *out_ctx = s;
     return BS_FORGE_OK;
@@ -1102,6 +1105,7 @@ static void vk_destroy_internal_gpu_slots(vk_subsys_ctx_t *s) {
 static void vk_shutdown(void *ctx) {
     if (!ctx) return;
     vk_subsys_ctx_t *s = (vk_subsys_ctx_t *)ctx;
+    p_vk_selftest_cleanup(&s->selftest);
     p_vk_khronos_destroy(s->khronos); s->khronos = NULL;
     p_vk_rpc_destroy(s->rpc); s->rpc = NULL;
     vk_parallel_rec_destroy(s->par_rec); s->par_rec = NULL;
