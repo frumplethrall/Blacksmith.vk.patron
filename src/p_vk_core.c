@@ -1284,7 +1284,7 @@ static int vk_record_create_swapchain(vk_subsys_ctx_t *s, const void *body) {
 #ifdef P_PATRON_VERSION_STR
         s->win_svc->set_active_patron(s->win_svc->ctx, "vk", P_PATRON_VERSION_STR);
 #else
-        s->win_svc->set_active_patron(s->win_svc->ctx, "vk", "0.2.0.0");
+        s->win_svc->set_active_patron(s->win_svc->ctx, "vk", "0.2.1.0");
 #endif
     }
     uint32_t sgen   = ++s->swap_gen;
