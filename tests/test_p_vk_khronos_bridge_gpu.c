@@ -445,9 +445,10 @@ static void run_temper_override_checks(const char *patron_path) {
                 VkPhysicalDeviceProperties props;
                 (void)bs_mem_zero(NULL, &props, sizeof(props));
                 if (p.enum_phys(inst, &n, &pd) == VK_SUCCESS && pd) p.get_props(pd, &props);
-                CHECK(strstr(props.deviceName, "Apple M1") != NULL && props.limits.maxImageDimension2D == 16384u,
-                      "K8b apple_m1 Temper propagates to VkPhysicalDeviceProperties (device='%s' max2D=%u)",
-                      props.deviceName, props.limits.maxImageDimension2D);
+                CHECK(props.vendorID == 0x10DEu && props.deviceID == 0x2D05u &&
+                      strstr(props.deviceName, "RTX 5060") != NULL && props.limits.maxImageDimension2D == 16384u,
+                      "K8b apple_m1 Temper propagates to VkPhysicalDeviceProperties (device='%s' vid=0x%x did=0x%x max2D=%u)",
+                      props.deviceName, props.vendorID, props.deviceID, props.limits.maxImageDimension2D);
                 p.destroy_inst(inst, NULL);
             } else {
                 CHECK(0, "K8b apple_m1 create_borrowed_instance failed");

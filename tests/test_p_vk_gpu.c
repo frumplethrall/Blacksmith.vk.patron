@@ -242,7 +242,7 @@ int main(void) {
         int rc = vk->exec_op(vk->ctx, VK_KIND_ASK, &ask, (uint32_t)sizeof(ask),
                              &ans, (uint32_t)sizeof(ans), &out_len);
         if (rc != BS_FORGE_OK || out_len < sizeof(ans) || ans.qid != 1u ||
-            ans.vendor_id != 0x106Bu || ans.device_name[0] == '\0') {
+            ans.vendor_id != 0x10DEu || ans.device_id == 0u || ans.device_name[0] == '\0') {
             fprintf(stderr, "[FAIL] T1_ASK_PROPS: rc=%d len=%u vendor=0x%x name='%s'\n",
                     rc, out_len, ans.vendor_id, ans.device_name);
             fails++;

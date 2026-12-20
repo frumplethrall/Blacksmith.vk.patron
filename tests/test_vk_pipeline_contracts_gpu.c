@@ -1968,9 +1968,10 @@ static int test_r18n_dynamic_vk_ext_advertisement_gpu(void) {
     vk_wire_caps_blob_t *blob = (vk_wire_caps_blob_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*blob));
     if (!blob) return 1;
 
-    /* (A) Native Apple Silicon profile (fake_nv=0): feature-bit <-> extension lockstep */
+    /* (A) Hardware-equivalent Temper profile (NVX off by default): feature-bit <-> extension lockstep */
     bs_os_unsetenv("MTLF_FAKE_NV");
     bs_os_unsetenv("MTLF_ENABLE_DLSS");
+    bs_os_unsetenv("BLACKSMITH_WIN_GPU_TEMPER");
     vk_test_env_t env;
     if (!vk_test_env_boot(&env, 0u)) { bs_mem_host_free(NULL, blob); vk_test_env_destroy(&env); return 1; }
     vk_ans_props_pkt_t props;
@@ -1985,7 +1986,8 @@ static int test_r18n_dynamic_vk_ext_advertisement_gpu(void) {
         int minlod_feat = (props.feat_v14 & VK_FEAT_V14_IMAGE_VIEW_MIN_LOD) != 0u;
         int eds2_feat   = (props.feat_v13 & VK_FEAT_V13_EXT_DYN_STATE_2) != 0u;
         uint32_t dg_v = 0u, lr_v = 0u;
-        int ok = (blob->dev_ext_count >= 95u) &&
+        int ok = (props.vendor_id == 0x10DEu) && (props.device_id != 0u) &&
+                 (blob->dev_ext_count >= 95u) &&
                  r18n_has_dev_ext(blob, "VK_KHR_device_group", &dg_v) && dg_v >= 4u &&
                  r18n_has_dev_ext(blob, "VK_KHR_line_rasterization", &lr_v) && lr_v >= 1u &&
                  (r18n_has_dev_ext(blob, "VK_KHR_ray_tracing_pipeline", NULL) == rt_feat) &&
@@ -2002,11 +2004,13 @@ static int test_r18n_dynamic_vk_ext_advertisement_gpu(void) {
     }
     vk_test_env_destroy(&env);
 
-    /* (B) Dynamic fake_nv=1 toggle: VK_NVX_* appear automatically (>96 total, proving expanded wire cap) */
+    /* (B) Dynamic fake_nv=1 + RTX 5080 Temper override: VK_NVX_* + 0x10DE:0x2C02 verified */
     bs_os_setenv("MTLF_FAKE_NV", "1", 1);
+    bs_os_setenv("BLACKSMITH_WIN_GPU_TEMPER", "rtx_5080", 1);
     vk_test_env_t env_nv;
     if (!vk_test_env_boot(&env_nv, 0u)) {
         bs_os_unsetenv("MTLF_FAKE_NV");
+        bs_os_unsetenv("BLACKSMITH_WIN_GPU_TEMPER");
         bs_mem_host_free(NULL, blob);
         vk_test_env_destroy(&env_nv);
         return 1;
@@ -2015,15 +2019,17 @@ static int test_r18n_dynamic_vk_ext_advertisement_gpu(void) {
     bs_mem_zero(env_nv.mem, blob, sizeof(*blob));
     uint32_t nvx_bin_v = 0u, nvx_img_v = 0u;
     if (!r18n_query_props_and_blob(&env_nv, &props, blob) ||
+        props.vendor_id != 0x10DEu || props.device_id != 0x2C02u ||
         blob->dev_ext_count <= 96u ||
         !r18n_has_dev_ext(blob, "VK_NVX_binary_import", &nvx_bin_v) || nvx_bin_v < 2u ||
         !r18n_has_dev_ext(blob, "VK_NVX_image_view_handle", &nvx_img_v) || nvx_img_v < 4u) {
-        fprintf(stderr, "[FAIL] R18n_DYN_VK_EXTS: fake_nv=1 NVX toggle failed (cnt=%u bin=%u img=%u)\n",
-                blob->dev_ext_count, nvx_bin_v, nvx_img_v);
+        fprintf(stderr, "[FAIL] R18n_DYN_VK_EXTS: fake_nv=1/rtx_5080 failed (vid=0x%x did=0x%x cnt=%u bin=%u img=%u)\n",
+                props.vendor_id, props.device_id, blob->dev_ext_count, nvx_bin_v, nvx_img_v);
         fails++;
     }
     vk_test_env_destroy(&env_nv);
     bs_os_unsetenv("MTLF_FAKE_NV");
+    bs_os_unsetenv("BLACKSMITH_WIN_GPU_TEMPER");
     bs_mem_host_free(NULL, blob);
 
     if (fails == 0) {
