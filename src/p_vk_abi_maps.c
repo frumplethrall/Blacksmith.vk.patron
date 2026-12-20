@@ -290,7 +290,7 @@ static constexpr uint8_t kVkBlendFactorToMtl[19] = {
 
 uint32_t vk_map_blend_factor(uint32_t f) {
     return (f < (uint32_t)(sizeof(kVkBlendFactorToMtl) / sizeof(kVkBlendFactorToMtl[0])))
-        ? (uint32_t)kVkBlendFactorToMtl[f] : 0xFFFFFFFFu;
+        ? (uint32_t)kVkBlendFactorToMtl[f] : 1u; /* MTLBlendFactorOne safe fallback */
 }
 
 uint32_t vk_mtl_fmt_view_group(const bs_forge_frame_contract_v1_t *frame, uint32_t f) {

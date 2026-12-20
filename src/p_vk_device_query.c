@@ -332,41 +332,31 @@ static void dq_fill_props_features(const vk_device_query_t *dq, const bs_core_ca
     ans->feat_ext  = fext;
 }
 
-typedef struct vk_gpu_identity {
-    uint32_t    vendor_id;
-    uint32_t    device_id;
-    uint32_t    device_type;
-    uint32_t    driver_id;
-    uint32_t    driver_version;
-    const char *device_name;
-    const char *driver_name;
-    const char *driver_info;
-} vk_gpu_identity_t;
-
-/* Index 0 = native Apple Silicon (default), Index 1 = NVIDIA RTX 4090 spoof (fake_nv=1).
- * NVIDIA Vulkan driverVersion layout: (major << 22) | (minor << 14) | (sub << 6) | patch. */
-static const vk_gpu_identity_t kDqGpuIdentities[2] = {
-    {
-        .vendor_id      = 0x106Bu,
-        .device_id      = 0xA010u,
-        .device_type    = 1u, /* VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU */
-        .driver_id      = 14u,
-        .driver_version = (1u << 22) | (4u << 12) | 1u,
-        .device_name    = "Blacksmith Apple Silicon (Metal 4)",
-        .driver_name    = "Blacksmith",
-        .driver_info    = "Metal 4 Vulkan 1.4 Forge"
-    },
-    {
-        .vendor_id      = 0x10DEu,
-        .device_id      = 0x2684u, /* RTX 4090 */
-        .device_type    = 2u, /* VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU */
-        .driver_id      = 4u, /* VK_DRIVER_ID_NVIDIA_PROPRIETARY */
-        .driver_version = (615u << 22) | (0u << 14), /* NVIDIA 615.00 (>= 0x98960000 Enshrouded gate) */
-        .device_name    = "NVIDIA GeForce RTX 4090 (Blacksmith)",
-        .driver_name    = "NVIDIA",
-        .driver_info    = "615.00 (Blacksmith Metal 4)"
+static void dq_fill_win_gpu_identity(const bs_temper_profile_t *tp, vk_ans_props_pkt_t *ans) {
+    if (tp && tp->win_gpu.vendor_id != 0u) {
+        const bs_temper_win_gpu_t *g = &tp->win_gpu;
+        ans->vendor_id      = g->vendor_id;
+        ans->device_id      = g->device_id;
+        ans->device_type    = g->device_type ? g->device_type : BS_TEMPER_GPU_TYPE_DISCRETE;
+        ans->driver_id      = g->vk_driver_id ? g->vk_driver_id : 4u;
+        ans->driver_version = g->vk_driver_version ? g->vk_driver_version : (615u << 22);
+        snprintf(ans->device_name, sizeof(ans->device_name), "%s",
+                 g->gpu_name[0] ? g->gpu_name : "NVIDIA GeForce RTX 5060");
+        snprintf(ans->driver_name, sizeof(ans->driver_name), "%s",
+                 g->driver_name[0] ? g->driver_name : "NVIDIA");
+        snprintf(ans->driver_info, sizeof(ans->driver_info), "%s",
+                 g->driver_info[0] ? g->driver_info : "615.00 (Blacksmith Metal 4)");
+        return;
     }
-};
+    ans->vendor_id      = 0x10DEu;
+    ans->device_id      = 0x2D05u;
+    ans->device_type    = BS_TEMPER_GPU_TYPE_DISCRETE;
+    ans->driver_id      = 4u;
+    ans->driver_version = (615u << 22);
+    snprintf(ans->device_name, sizeof(ans->device_name), "NVIDIA GeForce RTX 5060");
+    snprintf(ans->driver_name, sizeof(ans->driver_name), "NVIDIA");
+    snprintf(ans->driver_info, sizeof(ans->driver_info), "615.00 (Blacksmith Metal 4)");
+}
 
 static void dq_fill_props_pkt(vk_device_query_t *dq, const vk_ask_pkt_t *ask, vk_ans_props_pkt_t *ans) {
     (void)bs_mem_zero(dq->mem, ans, sizeof(*ans));
@@ -374,14 +364,10 @@ static void dq_fill_props_pkt(vk_device_query_t *dq, const vk_ask_pkt_t *ask, vk
     dq_read_core_caps(dq, &cc);
     dq_effective_limits_t lim;
     dq_compute_hw_limits(dq, &cc, &lim);
-    const vk_gpu_identity_t *id     = &kDqGpuIdentities[dq->d.fake_nv ? 1u : 0u];
+    const bs_temper_profile_t *tp   = dq->d.temper_svc ? dq->d.temper_svc->profile : NULL;
     ans->qid                        = ask->qid;
     ans->api_version                = (1u << 22) | (4u << 12);      /* Vulkan 1.4.0 */
-    ans->driver_version             = id->driver_version;
-    ans->vendor_id                  = id->vendor_id;
-    ans->device_id                  = id->device_id;
-    ans->device_type                = id->device_type;
-    ans->driver_id                  = id->driver_id;
+    dq_fill_win_gpu_identity(tp, ans);
     ans->max_image_dim_2d           = lim.dim2d;
     ans->max_image_dim_3d           = lim.dim3d;
     ans->max_array_layers           = lim.layers;
@@ -412,8 +398,10 @@ static void dq_fill_props_pkt(vk_device_query_t *dq, const vk_ask_pkt_t *ask, vk
 
     dq_fill_props_features(dq, &cc, ans);
 
-    ans->uma_heap_bytes    = lim.uma_ws;
-    ans->uma_budget_bytes  = lim.uma_ws;
+    uint64_t vram_bytes    = (tp && tp->win_gpu.effective_vram_bytes)
+                                 ? tp->win_gpu.effective_vram_bytes : lim.uma_ws;
+    ans->uma_heap_bytes    = vram_bytes;
+    ans->uma_budget_bytes  = vram_bytes;
     ans->mem_type_count    = 3u;
     ans->mem_type_flags[0] = 1u;                /* DEVICE_LOCAL */
     ans->mem_type_flags[1] = 1u | 2u | 4u;      /* DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT */
@@ -436,14 +424,6 @@ static void dq_fill_props_pkt(vk_device_query_t *dq, const vk_ask_pkt_t *ask, vk
     ans->native_fmt_a8 = dq->native_fmt_a8;
     (void)bs_mem_copy(dq->mem, ans->pipeline_cache_uuid, sizeof(ans->pipeline_cache_uuid),
                       p_vk_disk_cache_uuid(), 16u);
-    const bs_temper_profile_t *tp = dq->d.temper_svc ? dq->d.temper_svc->profile : NULL;
-    if (!dq->d.fake_nv && tp && tp->chip_name[0] != '\0') {
-        snprintf(ans->device_name, sizeof(ans->device_name), "Blacksmith %s (Metal 4)", tp->chip_name);
-    } else {
-        snprintf(ans->device_name, sizeof(ans->device_name), "%s", id->device_name);
-    }
-    snprintf(ans->driver_name, sizeof(ans->driver_name), "%s", id->driver_name);
-    snprintf(ans->driver_info, sizeof(ans->driver_info), "%s", id->driver_info);
 }
 
 /* ============================================================================
