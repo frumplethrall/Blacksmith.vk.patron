@@ -61,7 +61,8 @@ typedef struct vk_vol_bound_ent {
 } vk_vol_bound_ent_t;
 
 typedef struct vk_bound_ds_rec {
-    uint32_t ds_id, pl_id, bind_tex_epoch;
+    uint64_t bind_epoch;
+    uint32_t ds_id, pl_id, bind_tex_epoch, bind_ds_version;
     uint8_t  valid, is_push, dyn_cnt;
     uint32_t dyn_offs[32];
 } vk_bound_ds_rec_t;
@@ -110,6 +111,7 @@ struct p_vk_descriptors {
     uint32_t               comp_vol_bound_cnt;
     vk_bound_ds_rec_t      cur_bound[VK_DESC_BP_COUNT][8];
     uint32_t               synced_tex_epoch[VK_DESC_BP_COUNT];
+    uint64_t               bind_epoch;
     uint8_t                active_bp;
     uint8_t                bp_dirty_mask[VK_DESC_BP_COUNT];
     uint8_t                bp_dyn_dirty[VK_DESC_BP_COUNT];
@@ -303,6 +305,7 @@ void p_vk_descriptors_reset_cmdbuf_state(p_vk_descriptors_t *m) {
     if (!m) return;
     m->comp_vol_bound_cnt = 0u;
     m->active_bp          = 0xFFu;
+    m->bind_epoch++;
     m->tongs_vt.stream_pass_cache_end(m->stream);
     for (uint32_t bp = 0u; bp < VK_DESC_BP_COUNT; bp++) {
         for (uint32_t psi = 0u; psi < 8u; psi++) {
@@ -1539,10 +1542,21 @@ static void desc_bind_cmd(p_vk_descriptors_t *m, const vk_cmd_bind_ds_host_t *c,
             if (!in_pre_scan) desc_record_bound_set(m, bp, sidx, did, c->pl_id, 0, sub_dyn, take);
             else m->active_bp = 0xFFu;
         } else if (sidx < 8u) {
+            vk_bound_ds_rec_t *r = &m->cur_bound[bp][sidx];
+            if (m->active_bp == (uint8_t)bp && (m->bp_dirty_mask[bp] & (uint8_t)(1u << sidx)) == 0u &&
+                r->valid && !r->is_push && r->ds_id == did && r->pl_id == c->pl_id &&
+                take == 0u && r->dyn_cnt == 0u && !ds->has_tex &&
+                r->bind_ds_version == ds->version &&
+                r->bind_epoch != 0ull && r->bind_epoch == m->bind_epoch) {
+                dyn_pos += need;
+                continue;
+            }
             vk_host_ds_t *pds = &m->push_ds[bp][sidx];
             pds->valid = pds->bind_cnt = pds->iub_cnt = 0u;
             pds->has_tex = 0u;
             desc_record_bound_set(m, bp, sidx, did, c->pl_id, 0, sub_dyn, take);
+            r->bind_ds_version = 0u;
+            r->bind_epoch      = 0ull;
             if (ds_update_scalar_dyn_offsets(m, dsl, c->pl_id, bp, sidx, sub_dyn, take, 0)) m->bp_dyn_dirty[bp] = 1u;
             m->bp_dirty_mask[bp] |= (uint8_t)(1u << sidx);
         }
@@ -1584,7 +1598,10 @@ void p_vk_descriptors_push_desc(p_vk_descriptors_t *m, const vk_cmd_push_desc_ho
 }
 
 static int desc_replay_bp_sets(p_vk_descriptors_t *m, uint32_t bp, uint8_t replay_mask, int ep_chg, uint32_t cur_ep) {
-    for (uint32_t s = 0u; s < 8u; s++) {
+    uint32_t mask = ep_chg ? 0xFFu : (uint32_t)replay_mask;
+    while (mask != 0u) {
+        uint32_t s = (uint32_t)__builtin_ctz(mask);
+        mask &= (mask - 1u);
         vk_bound_ds_rec_t *r = &m->cur_bound[bp][s];
         if (!r->valid) continue;
         vk_host_ds_t *ds = r->is_push ? &m->push_ds[bp][s]
@@ -1596,7 +1613,9 @@ static int desc_replay_bp_sets(p_vk_descriptors_t *m, uint32_t bp, uint8_t repla
             need = ds->has_tex ? 1 : 0;
         }
         if (!need) continue;
-        r->bind_tex_epoch = cur_ep;
+        r->bind_tex_epoch  = cur_ep;
+        r->bind_ds_version = ds->version;
+        r->bind_epoch      = m->bind_epoch;
         vk_desc_dsl_view_t dsl_v;
         const vk_desc_dsl_view_t *dsl = r->is_push
             ? (vk_desc_layout_pl_get_push_dsl(m->layouts, r->pl_id, s, &dsl_v) ? &dsl_v : NULL)
@@ -1634,7 +1653,7 @@ int p_vk_descriptors_activate_bp(p_vk_descriptors_t *m, uint32_t bp) {
     return switched;
 }
 
-void p_vk_descriptors_invalidate_active_bp(p_vk_descriptors_t *m) { if (m) m->active_bp = 0xFFu; }
+void p_vk_descriptors_invalidate_active_bp(p_vk_descriptors_t *m) { if (m) { m->active_bp = 0xFFu; m->bind_epoch++; } }
 
 void p_vk_descriptors_sync_rt_tex_epoch(p_vk_descriptors_t *m) {
     if (!m || !m->deps.tex) return;
@@ -1675,8 +1694,8 @@ uint32_t p_vk_descriptors_get_bp_dyn_offsets(const p_vk_descriptors_t *m, uint32
 
 /* ---------------- Pass DS Cache, Prescan Helpers & Volumetrics ---------------- */
 
-void p_vk_descriptors_pass_cache_begin(p_vk_descriptors_t *m) { if (m && m->stream) m->tongs_vt.stream_pass_cache_begin(m->stream); }
-void p_vk_descriptors_pass_cache_end(p_vk_descriptors_t *m)   { if (m && m->stream) m->tongs_vt.stream_pass_cache_end(m->stream); }
+void p_vk_descriptors_pass_cache_begin(p_vk_descriptors_t *m) { if (m) { m->bind_epoch++; if (m->stream) m->tongs_vt.stream_pass_cache_begin(m->stream); } }
+void p_vk_descriptors_pass_cache_end(p_vk_descriptors_t *m)   { if (m) { m->bind_epoch++; if (m->stream) m->tongs_vt.stream_pass_cache_end(m->stream); } }
 
 void p_vk_descriptors_rebind_cached_argbufs(const p_vk_descriptors_t *m, uint32_t set_mask) {
     if (!m) return;
