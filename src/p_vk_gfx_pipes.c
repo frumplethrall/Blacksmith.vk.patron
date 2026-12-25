@@ -1674,6 +1674,19 @@ uint32_t p_vk_gfx_pipes_phys_flags(const p_vk_gfx_pipes_t *m, uint32_t phys_slot
     return f;
 }
 
+int p_vk_gfx_pipes_get_pfx_filter(const p_vk_gfx_pipes_t *m, uint32_t vgpso_id,
+                                  p_vk_kit_spirv_filter_meta_t *out_meta, uint8_t *out_opaque_full) {
+    if (!m || !m->host_gpsos || vgpso_id == 0u || vgpso_id >= m->gpso_cap) return 0;
+    const vk_host_gpso_t *hg = &m->host_gpsos[vgpso_id];
+    if (!hg->valid) return 0;
+    if (out_opaque_full) *out_opaque_full = hg->opaque_full;
+    if (out_meta) {
+        if (hg->pfx_filter.kind != P_VK_KIT_SPIRV_FILTER_NONE) *out_meta = hg->pfx_filter;
+        else out_meta->kind = P_VK_KIT_SPIRV_FILTER_NONE;
+    }
+    return 1;
+}
+
 /* ---------------- MRT-Superset / Viewport-Sign Variant Compatibility ---------------- */
 
 static uint64_t pso_mrt_var_key_hash(uint32_t base_slot, uint32_t base_gen, uint32_t color_fmt,

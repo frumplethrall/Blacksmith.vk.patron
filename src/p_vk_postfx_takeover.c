@@ -295,20 +295,21 @@ static uint32_t pfx_collect_passes(const vk_postfx_takeover_t *pt, const uint8_t
             case VK_CMD_DRAW_INDEXED: {
                 if (in_rp) {
                     cur.draw_cnt++;
-                    vk_gpso_info_t hg;
-                    if (cur.draw_cnt == 1u && p_vk_gfx_pipes_get_gpso_info(pt->pso, cur_vgpso, &hg)) {
+                    p_vk_kit_spirv_filter_meta_t fm;
+                    uint8_t opaque_full = 0u;
+                    if (cur.draw_cnt == 1u && p_vk_gfx_pipes_get_pfx_filter(pt->pso, cur_vgpso, &fm, &opaque_full)) {
                         cur.vgpso       = cur_vgpso;
-                        cur.filter_kind = hg.pfx_filter.kind;
-                        cur.has_blend   = hg.opaque_full ? 0u : 1u;
+                        cur.filter_kind = fm.kind;
+                        cur.has_blend   = opaque_full ? 0u : 1u;
                         if (cur.filter_kind != P_VK_KIT_SPIRV_FILTER_NONE) {
-                            cur.tex0_vtex = pfx_ds_find_tex(pt, cur_ds, hg.pfx_filter.tex0_set, hg.pfx_filter.tex0_bind);
-                            if (hg.pfx_filter.has_accum_tex || cur.filter_kind == P_VK_KIT_SPIRV_FILTER_MBLUR_GATHER) {
-                                cur.tex1_vtex = pfx_ds_find_tex(pt, cur_ds, hg.pfx_filter.tex1_set, hg.pfx_filter.tex1_bind);
+                            cur.tex0_vtex = pfx_ds_find_tex(pt, cur_ds, fm.tex0_set, fm.tex0_bind);
+                            if (fm.has_accum_tex || cur.filter_kind == P_VK_KIT_SPIRV_FILTER_MBLUR_GATHER) {
+                                cur.tex1_vtex = pfx_ds_find_tex(pt, cur_ds, fm.tex1_set, fm.tex1_bind);
                             }
                             if (cur.filter_kind == P_VK_KIT_SPIRV_FILTER_MBLUR_GATHER) {
-                                cur.tex2_vtex = pfx_ds_find_tex(pt, cur_ds, hg.pfx_filter.tex2_set, hg.pfx_filter.tex2_bind);
+                                cur.tex2_vtex = pfx_ds_find_tex(pt, cur_ds, fm.tex2_set, fm.tex2_bind);
                             }
-                            cur.ubo_scale = pfx_read_ubo_scale(pt, &hg.pfx_filter, cur_ds, cur_dyn_offs, cur_dyn_cnt);
+                            cur.ubo_scale = pfx_read_ubo_scale(pt, &fm, cur_ds, cur_dyn_offs, cur_dyn_cnt);
                         }
                     }
                 }
