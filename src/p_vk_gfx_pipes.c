@@ -373,12 +373,15 @@ static void gpso_on_phys_evict(uint32_t evicted_slot, void *ctx) {
 
 /* ---------------- Stand-in / Blit / Clear PSO & Static Stencil DS Delegation ---------------- */
 
-uint32_t p_vk_gfx_pipes_standin_for(const p_vk_gfx_pipes_t *m, uint32_t phys_slot) {
+uint32_t p_vk_gfx_pipes_standin_for(const p_vk_gfx_pipes_t *m, uint32_t phys_slot, uint32_t *out_gen) {
+    if (out_gen) *out_gen = 0u;
     if (!m || !pso_windowed(m) || m->deps.no_standin || pso_flip_seq(m) <= 5u ||
         !m->phys_meta || phys_slot >= m->phys_meta_cap || m->phys_meta[phys_slot].has_side_effects) {
         return 0u;
     }
-    return (uint32_t)m->phys_meta[phys_slot].standin_slot;
+    uint32_t slot = (uint32_t)m->phys_meta[phys_slot].standin_slot;
+    if (slot != 0u && out_gen) *out_gen = m->phys_meta[phys_slot].standin_gen;
+    return slot;
 }
 
 uint32_t p_vk_gfx_pipes_get_blit_pso(p_vk_gfx_pipes_t *m, vk_blit_pso_kind_t kind,
@@ -1793,20 +1796,23 @@ int p_vk_gfx_pipes_matches_pass(const p_vk_gfx_pipes_t *m, uint32_t base_slot, c
     return 1;
 }
 
+static void pso_fill_set_pso(const p_vk_gfx_pipes_t *m, uint32_t slot, uint32_t gen,
+                             int allow_standin, bs_core_set_pso_t *out_pso) {
+    if (!out_pso) return;
+    uint32_t sg = 0u;
+    uint32_t si = allow_standin ? p_vk_gfx_pipes_standin_for(m, slot, &sg) : 0u;
+    *out_pso = (bs_core_set_pso_t){ slot, gen, si, sg };
+}
+
 int p_vk_gfx_pipes_resolve_pass_compat(p_vk_gfx_pipes_t *m, uint32_t base_slot, uint32_t base_gen,
-                                   const vk_pso_pass_fmt_t *pf,
-                                   uint32_t *out_slot, uint32_t *out_gen, uint32_t *out_standin) {
+                                   const vk_pso_pass_fmt_t *pf, bs_core_set_pso_t *out_pso) {
     if (!m || !pf || p_vk_gfx_pipes_matches_pass(m, base_slot, pf)) {
-        *out_slot = base_slot;
-        *out_gen  = base_gen;
-        if (out_standin) *out_standin = (pf && pf->allow_standin) ? p_vk_gfx_pipes_standin_for(m, base_slot) : 0u;
+        pso_fill_set_pso(m, base_slot, base_gen, (pf && pf->allow_standin) ? 1 : 0, out_pso);
         return 1;
     }
     const vk_pipe_compile_job_t *bj = pso_lookup_base_job(m, base_slot);
     if (!bj) {
-        *out_slot = base_slot;
-        *out_gen  = base_gen;
-        if (out_standin) *out_standin = pf->allow_standin ? p_vk_gfx_pipes_standin_for(m, base_slot) : 0u;
+        pso_fill_set_pso(m, base_slot, base_gen, pf->allow_standin ? 1 : 0, out_pso);
         return 0;
     }
     uint32_t want_fmt0  = (pf->color_fmt == 0xFFFFFFFFu) ? 0xFFFFFFFFu
@@ -1822,9 +1828,7 @@ int p_vk_gfx_pipes_resolve_pass_compat(p_vk_gfx_pipes_t *m, uint32_t base_slot, 
         uint32_t vs = m->mrt_vars[hi].var_slot;
         p_vk_slot_lru_touch(m->lru, vs, 0u, pso_frame_n(m));
         if (__builtin_expect(p_vk_shader_sched_inflight(m->deps.comp) > 0u, 0)) p_vk_shader_sched_boost_pso(m->deps.comp, 0, vs);
-        *out_slot = vs;
-        *out_gen  = m->mrt_vars[hi].var_gen;
-        if (out_standin) *out_standin = pf->allow_standin ? p_vk_gfx_pipes_standin_for(m, vs) : 0u;
+        pso_fill_set_pso(m, vs, m->mrt_vars[hi].var_gen, pf->allow_standin ? 1 : 0, out_pso);
         return 1;
     }
     uint64_t frame_n = pso_frame_n(m);
@@ -1832,9 +1836,7 @@ int p_vk_gfx_pipes_resolve_pass_compat(p_vk_gfx_pipes_t *m, uint32_t base_slot, 
     uint32_t vslot = 0u, vgen = 0u;
     if (!p_vk_slot_lru_alloc_or_evict(m->lru, 0u, 0, 0ull, 0ull, frame_n,
                                       gpso_on_phys_evict, m, &vslot, &vgen, NULL)) {
-        *out_slot = base_slot;
-        *out_gen  = base_gen;
-        if (out_standin) *out_standin = pf->allow_standin ? p_vk_gfx_pipes_standin_for(m, base_slot) : 0u;
+        pso_fill_set_pso(m, base_slot, base_gen, pf->allow_standin ? 1 : 0, out_pso);
         return 0;
     }
     if (vgen > 1u) pso_mrt_var_prune_slot(m, vslot, vgen, 0);
@@ -1860,9 +1862,7 @@ int p_vk_gfx_pipes_resolve_pass_compat(p_vk_gfx_pipes_t *m, uint32_t base_slot, 
     ent.var_slot = vslot;
     ent.var_gen  = vgen;
     pso_mrt_var_insert(m, &ent);
-    *out_slot = vslot;
-    *out_gen  = vgen;
-    if (out_standin) *out_standin = pf->allow_standin ? p_vk_gfx_pipes_standin_for(m, vslot) : 0u;
+    pso_fill_set_pso(m, vslot, vgen, pf->allow_standin ? 1 : 0, out_pso);
     return 1;
 }
 

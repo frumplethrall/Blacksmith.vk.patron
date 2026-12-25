@@ -205,7 +205,7 @@ void p_vk_gfx_pipes_emit_comp_spec_ubo(const p_vk_gfx_pipes_t *m, uint32_t cur_v
 void p_vk_gfx_pipes_get_spec_stats(const p_vk_gfx_pipes_t *m, uint32_t *out_vs, uint32_t *out_fs, uint32_t *out_cs);
 
 /* Stand-in, Blit, Clear PSO & Static Stencil DS caches */
-uint32_t p_vk_gfx_pipes_standin_for(const p_vk_gfx_pipes_t *m, uint32_t phys_slot);
+uint32_t p_vk_gfx_pipes_standin_for(const p_vk_gfx_pipes_t *m, uint32_t phys_slot, uint32_t *out_gen);
 uint32_t p_vk_gfx_pipes_get_blit_pso(p_vk_gfx_pipes_t *m, vk_blit_pso_kind_t kind,
                                  uint32_t mtl_fmt, uint32_t *out_gen);
 uint32_t p_vk_gfx_pipes_get_clear_pso(p_vk_gfx_pipes_t *m, const vk_clear_pso_desc_t *desc,
@@ -223,8 +223,7 @@ void p_vk_gfx_pipes_refresh_gpso_stencil_ds(p_vk_gfx_pipes_t *m, uint32_t vgpso_
 /* MRT-superset / viewport-sign variant compatibility & viewport-sign tracking */
 int  p_vk_gfx_pipes_matches_pass(const p_vk_gfx_pipes_t *m, uint32_t base_slot, const vk_pso_pass_fmt_t *pass_fmt);
 int  p_vk_gfx_pipes_resolve_pass_compat(p_vk_gfx_pipes_t *m, uint32_t base_slot, uint32_t base_gen,
-                                    const vk_pso_pass_fmt_t *pass_fmt,
-                                    uint32_t *out_slot, uint32_t *out_gen, uint32_t *out_standin);
+                                    const vk_pso_pass_fmt_t *pass_fmt, bs_core_set_pso_t *out_pso);
 void p_vk_gfx_pipes_note_viewport_sign(p_vk_gfx_pipes_t *m, uint8_t vp_neg);
 
 #ifdef __cplusplus
