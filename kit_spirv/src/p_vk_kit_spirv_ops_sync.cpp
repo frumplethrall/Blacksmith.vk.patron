@@ -537,9 +537,10 @@ const SubgroupOpEntry *lookup_subgroup_op(uint32_t op) {
 }
 
 consteval bool verify_subgroup_table() {
+  if (!spv_op_is_subgroup(OpGroupNonUniformRotateKHR)) return false;
   for (size_t i = 0; i < kSubgroupCount; ++i) {
     const SubgroupOpEntry &e = kSubgroupOpTable[i];
-    if (e.spv_op != kSubgroupBase + i || !e.fn) return false;
+    if (e.spv_op != kSubgroupBase + i || !spv_op_is_subgroup(e.spv_op) || !e.fn) return false;
     if ((e.flags & kSgAssoc) != 0u && (!e.air_pfx || !e.id_fn || !e.comb_fn)) return false;
   }
   return true;

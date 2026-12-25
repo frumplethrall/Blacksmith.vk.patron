@@ -1080,8 +1080,10 @@ static int run_p6f4_regress(diff_core_t *dc, p_vk_kit_spirv_ctx_t *kit2) {
     int has_interp = (rc_p == BS_SMELTER_OK) &&
                      ((fart.fs_tbdr_flags & BS_SMELTER_FS_FLAG_PRIM_ID) != 0u) &&
                      bs_mem_find(air_b, fart.byte_len, "air.interpolate_offset_perspective.v3f32", 40u) != NULL &&
-                     bs_mem_find(air_b, fart.byte_len, "air.dfdx.f32", 12u) != NULL &&
-                     bs_mem_find(air_b, fart.byte_len, "air.quad_shuffle_xor.u.i32", 26u) != NULL;
+                     bs_mem_find(air_b, fart.byte_len, "air.dfdx.v3f32", 14u) != NULL &&
+                     bs_mem_find(air_b, fart.byte_len, "air.quad_shuffle_xor.u.i32", 26u) != NULL &&
+                     bs_mem_find(air_b, fart.byte_len, "air.sample_texture_cube_grad.v4f32", 34u) != NULL &&
+                     bs_mem_find(air_b, fart.byte_len, "air.simd_any", 12u) == NULL;
     int ok_p = has_interp && (!have_aval || (diff_air_validate(aval, air_a, vart.byte_len) &&
                                              diff_air_validate(aval, air_b, fart.byte_len)));
     if (ok_p) {

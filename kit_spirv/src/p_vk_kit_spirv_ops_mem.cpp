@@ -1093,6 +1093,9 @@ static MVal load_uc_ptr(const SpvLowerer &self, LowerCtx &c, const SVar &sv, con
   if (vt.kind == STypeKind::Image) {
     fill_img_meta(out, self, vt, vt.img_sampled == 2u, c.opts.multiview, uses_dref);
     out.img_is_coherent = sv.coherent; out.img_is_non_readable = sv.non_readable;
+    if (c.subpass_rt_in_param.find(ptr.base_var) != c.subpass_rt_in_param.end()) {
+      out.is_subpass_rt_in = true;
+    }
     if (vt.img_dim == 5u) {
       auto sit = c.var_buf_size.find(ptr.base_var);
       if (sit != c.var_buf_size.end()) out.texbuf_shift = sit->second;

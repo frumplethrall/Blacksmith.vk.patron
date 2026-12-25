@@ -112,6 +112,13 @@ static int kit_lower_stage_to_mod(p_vk_kit_spirv_ctx_t *ctx,
     }
     lo.logic_op_enable       = (req->stage == BS_SMELTER_STAGE_FS && req->logic_op_enable != 0u);
     lo.logic_op              = req->logic_op & 15u;
+    lo.has_subpass_fusion    = (req->stage == BS_SMELTER_STAGE_FS && req->has_subpass_fusion != 0u);
+    if (lo.has_subpass_fusion) {
+        for (uint32_t ci = 0u; ci < 8u; ci++) {
+            lo.subpass_color_out_slot[ci] = req->subpass_color_out_slot[ci];
+            lo.subpass_color_in_slot[ci]  = req->subpass_color_in_slot[ci];
+        }
+    }
     lo.rt_ctx_need_mask      = req->rt_ctx_need_mask;
     lo.rt_pipe_hints         = req->rt_pipe_hints;
     lo.air_trace             = ((ctx->flags & BS_SMELTER_CTX_FLAG_TRACE_REJECTS) != 0u);

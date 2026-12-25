@@ -276,6 +276,7 @@ constexpr SpvDecEntry kSpvDecTable[] = {
   { 32u,                 nullptr,                       &SpvLowerer::dec_index,         nullptr                       },
   { kDecBinding,         &SpvLowerer::dec_binding,      nullptr,                        nullptr                       },
   { kDecDescriptorSet,   &SpvLowerer::dec_set,          nullptr,                        nullptr                       },
+  { kDecInputAttachmentIndex, &SpvLowerer::dec_input_att_idx, nullptr,                  nullptr                       },
   { kDecBuiltIn,         &SpvLowerer::dec_builtin,      nullptr,                        nullptr                       },
   { kDecArrayStride,     nullptr,                       &SpvLowerer::dec_array_stride,  nullptr                       },
   { 3u,                  nullptr,                       nullptr,                        &SpvLowerer::dec_buffer_block },
@@ -1145,6 +1146,7 @@ static void init_parse_dec_vecs(SpvLowerer &self, uint32_t n) {
   self.types.resize(n); self.consts.resize(n); self.vars.resize(n); self.var_uses_dref.assign(n, 0u);
   self.dec_spec_id.assign(n, -1); self.dec_location.assign(n, -1); self.dec_binding.assign(n, -1);
   self.dec_component.assign(n, 0u); self.dec_index.assign(n, 0u); self.dec_set.assign(n, 0);
+  self.dec_input_att_idx.assign(n, -1);
   self.dec_builtin.assign(n, -1); self.dec_array_stride.assign(n, 0u); self.dec_fp_rounding.assign(n, -1);
   self.dec_flat.assign(n, false); self.dec_nopersp.assign(n, false);
   self.dec_centroid.assign(n, false); self.dec_sample.assign(n, false);
@@ -1159,7 +1161,8 @@ static void init_parse_dec_vecs(SpvLowerer &self, uint32_t n) {
 static void apply_var_decs(const SpvLowerer &self, SVar &v, uint32_t vid, uint32_t stage) {
   v.location = self.dec_location[vid]; v.component = self.dec_component[vid];
   v.index = self.dec_index[vid]; v.binding = self.dec_binding[vid];
-  v.desc_set = self.dec_set[vid]; v.builtin = self.dec_builtin[vid];
+  v.desc_set = self.dec_set[vid]; v.input_att_idx = self.dec_input_att_idx[vid];
+  v.builtin = self.dec_builtin[vid];
   v.flat = self.dec_flat[vid] || (stage == 1u && self.dec_per_primitive[vid]);
   v.nopersp = self.dec_nopersp[vid]; v.centroid = self.dec_centroid[vid]; v.sample = self.dec_sample[vid];
   v.per_primitive = self.dec_per_primitive[vid] || struct_has_per_prim_member(self, v.val_type_id);

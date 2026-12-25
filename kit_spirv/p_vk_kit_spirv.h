@@ -203,6 +203,9 @@ typedef struct p_vk_kit_spirv_stage_req {
     uint8_t                        fs_att_logic_fmt[8]; /* enum p_vk_logic_fmt per color attachment 0..7 */
     uint8_t                        logic_op_enable;     /* 1 = lower VkLogicOp via Metal [[color(N)]] */
     uint8_t                        logic_op;            /* raw VkLogicOp (0..15) */
+    uint8_t                        has_subpass_fusion;  /* 1 = fused deferred subpass: remap outputs & SubpassData -> [[color(N)]] */
+    int8_t                         subpass_color_out_slot[8]; /* logical FS output loc -> union physical [[color(N)]] (-1=identity) */
+    int8_t                         subpass_color_in_slot[8];  /* InputAttachmentIndex -> union physical [[color(N)]] (-1=DRAM tex) */
     uint32_t                       rt_ctx_need_mask;    /* 0 -> P_VK_RT_CTX_NEED_ALL */
     uint32_t                       rt_pipe_hints;       /* P_VK_RT_PIPE_HINT_* */
     uint32_t                       spec_count;

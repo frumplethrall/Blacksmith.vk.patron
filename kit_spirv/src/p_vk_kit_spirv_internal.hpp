@@ -397,6 +397,7 @@ constexpr uint32_t kDecXfbBuffer = 36;
 constexpr uint32_t kDecXfbStride = 37;
 constexpr uint32_t kDecFpRoundingMode = 39;
 constexpr uint32_t kDecNoContraction = 42;
+constexpr uint32_t kDecInputAttachmentIndex = 43;
 constexpr uint32_t kDecPerPrimitiveEXT = 5271;
 
 /* BuiltIns */
@@ -546,6 +547,7 @@ struct SVar {
   uint32_t index = 0u; /* Dual-source blend index (Decoration Index = 32) */
   int32_t binding = -1;
   int32_t desc_set = 0;
+  int32_t input_att_idx = -1;
   int32_t builtin = -1;
   bool flat = false;
   bool nopersp = false;
@@ -600,6 +602,7 @@ struct MVal {
   bool img_is_depth = false;
   bool img_is_storage = false;
   bool img_is_ms = false;
+  bool is_subpass_rt_in = false;
   bool is_coherent = false;
   bool img_is_coherent = false;
   bool img_is_non_readable = false;
@@ -670,6 +673,9 @@ struct LowerOpts {
   uint8_t fs_att_logic_fmt[8] = {0, 0, 0, 0, 0, 0, 0, 0}; /* enum p_vk_logic_fmt */
   bool    logic_op_enable = false;
   uint8_t logic_op = 3u;                                  /* VK_LOGIC_OP_COPY */
+  bool    has_subpass_fusion = false;
+  int8_t  subpass_color_out_slot[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+  int8_t  subpass_color_in_slot[8]  = {-1, -1, -1, -1, -1, -1, -1, -1};
   uint32_t rt_ctx_need_mask = 0u;                         /* 0 -> P_VK_RT_CTX_NEED_ALL */
   uint32_t rt_pipe_hints = 0u;                            /* P_VK_RT_PIPE_HINT_* */
   bool air_trace = false;
@@ -766,6 +772,7 @@ struct LowerCtx {
   bs_mem::Map<uint32_t, uint8_t> fs_out_cls;       /* field_idx -> 1=float4, 2=uint4, 3=int4 */
   bs_mem::Map<uint32_t, uint8_t> fs_logic_fmt;     /* field_idx -> enum p_vk_logic_fmt */
   bs_mem::Map<uint32_t, uint32_t> fs_logic_in_param; /* field_idx -> RenderTargetIn param idx */
+  bs_mem::Map<uint32_t, uint32_t> subpass_rt_in_param; /* SubpassData var_id -> RenderTargetIn param idx */
   TypeId ret_ty{};
   bs_mem::Vec<TypeId> out_fields;
   bs_mem::Map<uint32_t, uint32_t> var_to_param;
@@ -825,6 +832,8 @@ struct LowerCtx {
   ValueId  mesh_cull_tg_ptr{};
   ValueId  mesh_idx_tg_ptr{};
   BlockId  mesh_epilog_bb{};
+  BlockId  fs_epilog_bb{};
+  ValueId  fs_demote_alloca{};
   BlockId  first_spv_bb{};
   bool     has_img_read = false;
   bool     has_img_sync = false;
@@ -942,15 +951,11 @@ struct LowerCtx {
   };
   bs_mem::Map<uint32_t, InterpOrigin> val_interp_origin;
   bs_mem::Map<uint32_t, InterpOrigin> alloca_interp_origin;
-  BlockId wsteep_cache_bb{};
-  ValueId wsteep_cache_val{};
-  BlockId grad_cache_bb{};
-  ValueId grad_cache_coord{};
-  ValueId grad_cache_dx{};
-  ValueId grad_cache_dy{};
-  ValueId grad_cache_dx_alt{};
-  ValueId grad_cache_dy_alt{};
-  ValueId grad_cache_div{};
+  BlockId  grad_cache_bb{};
+  ValueId  grad_cache_coord{};
+  ValueId  grad_cache_dx{};
+  ValueId  grad_cache_dy{};
+  uint32_t grad_cache_orig_param = UINT32_MAX;
   bs_mem::Vec<PendingPhi> pending_phis;
 
   LowerCtx(Module &m, const LowerOpts &o) : mod(m), opts(o) {
@@ -977,6 +982,12 @@ inline constexpr bool spv_op_is_atomic(uint32_t op) {
   return (op >= OpAtomicLoad && op <= 244u) ||
          op == OpAtomicFMinEXT || op == OpAtomicFMaxEXT ||
          (op >= OpAtomicFAddEXT && op <= 6038u);
+}
+
+/* Single-source SPIR-V non-uniform subgroup opcode classifier shared across lower and ops_sync. */
+inline constexpr bool spv_op_is_subgroup(uint32_t op) {
+  return (op >= OpGroupNonUniformElect && op <= OpGroupNonUniformQuadSwap) ||
+         op == OpGroupNonUniformRotateKHR;
 }
 
 ValueId synthesize_vs_subgroup_lane_id(LowerCtx &c);
@@ -1028,6 +1039,7 @@ struct SpvLowerer {
   bs_mem::Vec<uint32_t> dec_index;
   bs_mem::Vec<int32_t> dec_binding;
   bs_mem::Vec<int32_t> dec_set;
+  bs_mem::Vec<int32_t> dec_input_att_idx;
   bs_mem::Vec<int32_t> dec_builtin;
   bs_mem::Vec<uint32_t> dec_array_stride;
   bs_mem::Vec<bool> dec_flat;

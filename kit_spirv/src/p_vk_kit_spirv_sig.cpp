@@ -304,7 +304,7 @@ bool sig_fs_params(SigBuildCtx &sc) {
   Module &mod = c.mod;
   bool has_implicit_sample = false;
   scan_fs_interp_fn_vars(self, c.opts.provoking_flat_mask, c.interp_fn_vars, has_implicit_sample);
-  if (sc.has_bi(SpvBiSlot::FragCoord) || has_implicit_sample) {
+  if (sc.has_bi(SpvBiSlot::FragCoord)) {
     sc.add_param(c.fragcoord_param, mod.ty_f4(), ParamKind::Position, "float4", "frag_coord");
   }
   if (sc.has_bi(SpvBiSlot::FrontFacing))  sc.add_param(c.frontface_param,      mod.ty_i1(),  ParamKind::FrontFacing,            "bool",   "front_facing");
@@ -705,7 +705,12 @@ bool sig_fs_outputs(SigBuildCtx &sc) {
       vf.slots.resize(vf.leaves.size(), UINT32_MAX);
       for (size_t k = 0u; k < vf.leaves.size(); k++) {
         const IoLeafSlot &lf = vf.leaves[k];
-        uint64_t rkey = ((uint64_t)(uint32_t)lf.location << 4) | (uint64_t)sv.index;
+        int32_t phys_loc = lf.location;
+        if (c.opts.has_subpass_fusion && lf.location >= 0 && lf.location < 8 &&
+            c.opts.subpass_color_out_slot[lf.location] >= 0) {
+          phys_loc = c.opts.subpass_color_out_slot[lf.location];
+        }
+        uint64_t rkey = ((uint64_t)(uint32_t)phys_loc << 4) | (uint64_t)sv.index;
         auto it = rt_key_to_field.find(rkey);
         if (it != rt_key_to_field.end()) {
           vf.slots[k] = it->second;
@@ -714,8 +719,8 @@ bool sig_fs_outputs(SigBuildCtx &sc) {
         uint32_t ety = lf.elem_tid;
         if (ety < self.types.size() && self.types[ety].kind == STypeKind::Vec) ety = self.types[ety].elem;
         uint8_t cls = 1u;
-        if (lf.location >= 0 && lf.location < 8 && c.opts.fs_att_class[lf.location] != 0u) {
-          cls = c.opts.fs_att_class[lf.location];
+        if (phys_loc >= 0 && phys_loc < 8 && c.opts.fs_att_class[phys_loc] != 0u) {
+          cls = c.opts.fs_att_class[phys_loc];
         } else if (ety < self.types.size() && self.types[ety].kind == STypeKind::Int) {
           cls = self.types[ety].is_signed ? 3u : 2u;
         }
@@ -726,14 +731,14 @@ bool sig_fs_outputs(SigBuildCtx &sc) {
         c.out_fields.push_back((cls == 2u || cls == 3u) ? mod.ty_i4() : mod.ty_f4());
         OutputMeta fom;
         fom.kind = OutputKind::RenderTarget;
-        fom.index = (uint32_t)lf.location;
+        fom.index = (uint32_t)phys_loc;
         fom.dual_src_index = sv.index;
         fom.type_name = (cls == 2u) ? "uint4" : (cls == 3u) ? "int4" : "float4";
-        fom.arg_name = "color" + bs_mem::to_str(lf.location) +
+        fom.arg_name = "color" + bs_mem::to_str(phys_loc) +
                        (sv.index ? ("_idx" + bs_mem::to_str(sv.index)) : "");
         sc.ometas.push_back(fom);
-        sig_fs_bind_logic_in(sc, fidx, lf.location, sv.index, cls);
-        if (lf.location >= 0 && lf.location < 8) color_mask |= (uint16_t)(1u << lf.location);
+        sig_fs_bind_logic_in(sc, fidx, phys_loc, sv.index, cls);
+        if (phys_loc >= 0 && phys_loc < 8) color_mask |= (uint16_t)(1u << phys_loc);
       }
       c.out_flat[v_id] = std::move(vf);
     }
@@ -753,6 +758,41 @@ bool sig_fs_outputs(SigBuildCtx &sc) {
   }
   if (c.opts.out_color_mask) *c.opts.out_color_mask = color_mask;
   return true;
+}
+
+static void sig_bind_subpass_rt_inputs(SigBuildCtx &sc, const bs_mem::Vec<uint32_t> &subpass_rt_in_vars) {
+  LowerCtx &c = sc.c;
+  for (uint32_t vid : subpass_rt_in_vars) {
+    const SVar &sv = sc.self.vars[vid];
+    int32_t ploc_i = c.opts.subpass_color_in_slot[sv.input_att_idx];
+    if (ploc_i < 0 || ploc_i >= 8) continue;
+    uint32_t ploc = (uint32_t)ploc_i;
+    uint32_t pidx = UINT32_MAX;
+    for (uint32_t pi = 0u; pi < (uint32_t)sc.pmetas.size(); pi++) {
+      if (sc.pmetas[pi].kind == ParamKind::RenderTargetIn && sc.pmetas[pi].location == ploc) {
+        pidx = pi;
+        break;
+      }
+    }
+    if (pidx == UINT32_MAX) {
+      uint8_t cls = c.opts.fs_att_class[ploc];
+      if (cls == 0u) {
+        const SType &vt = sc.self.types[sv.val_type_id];
+        const SType &et = (vt.elem < sc.self.id_bound) ? sc.self.types[vt.elem] : SType{};
+        cls = (et.kind == STypeKind::Int) ? (et.is_signed ? 3u : 2u) : 1u;
+      }
+      pidx = (uint32_t)sc.ptypes.size();
+      sc.ptypes.push_back((cls == 2u || cls == 3u) ? c.mod.ty_i4() : c.mod.ty_f4());
+      ParamMeta pm;
+      pm.kind      = ParamKind::RenderTargetIn;
+      pm.location  = ploc;
+      pm.type_name = (cls == 2u) ? "uint4" : (cls == 3u) ? "int4" : "float4";
+      pm.arg_name  = "subpass_c" + bs_mem::to_str(ploc);
+      sc.pmetas.push_back(pm);
+    }
+    c.subpass_rt_in_param[vid] = pidx;
+    c.var_to_param[vid]        = pidx;
+  }
 }
 
 void sig_fs_post(SigBuildCtx &sc) {
@@ -1309,6 +1349,7 @@ bool SpvLowerer::setup_function_signature(LowerCtx &c, uint32_t &out_fn_pos, uin
     uint32_t push_var = 0u;
     bs_mem::Vec<uint32_t> buf_vars;
     bs_mem::Vec<uint32_t> tex_vars;
+    bs_mem::Vec<uint32_t> subpass_rt_in_vars;
     bs_mem::Vec<uint32_t> smp_vars;
     bs_mem::Vec<uint32_t> bindless_vars;
     bs_mem::Vec<uint32_t> tlas_vars;
@@ -1367,7 +1408,15 @@ bool SpvLowerer::setup_function_signature(LowerCtx &c, uint32_t &out_fn_pos, uin
             uint32_t ek = (it.elem < id_bound) ? (uint32_t)types[it.elem].kind : 0u;
             AIR_FAIL("img_type", (it.img_dim << 16) | (it.img_depth << 12) | (it.img_ms << 8) | (it.img_sampled << 4) | ek);
           }
-          if (it.img_dim == 6u && opts.stage == BS_SMELTER_STAGE_FS) { set_bi(SpvBiSlot::FragCoord); if (opts.multiview) set_bi(SpvBiSlot::ViewIndex); } tex_vars.push_back(vid);
+          if (vt.kind == STypeKind::Image && it.img_dim == 6u && opts.stage == BS_SMELTER_STAGE_FS &&
+              opts.has_subpass_fusion && !it.img_arrayed && !it.img_ms && !opts.multiview &&
+              v.input_att_idx >= 0 && v.input_att_idx < 8 &&
+              opts.subpass_color_in_slot[v.input_att_idx] >= 0) {
+            subpass_rt_in_vars.push_back(vid);
+          } else {
+            if (it.img_dim == 6u && opts.stage == BS_SMELTER_STAGE_FS) { set_bi(SpvBiSlot::FragCoord); if (opts.multiview) set_bi(SpvBiSlot::ViewIndex); }
+            tex_vars.push_back(vid);
+          }
         } else if (vt.kind == STypeKind::Sampler) {
           smp_vars.push_back(vid);
         } else if (vt.kind == STypeKind::AccelStruct) {
@@ -1390,7 +1439,8 @@ bool SpvLowerer::setup_function_signature(LowerCtx &c, uint32_t &out_fn_pos, uin
                 v.bindless_slice = be ? (uint32_t)be->slice_id : 0u;
                 bindless_vars.push_back(vid);
               } else {
-                if (it.img_dim == 6u && opts.stage == BS_SMELTER_STAGE_FS) { set_bi(SpvBiSlot::FragCoord); if (opts.multiview) set_bi(SpvBiSlot::ViewIndex); } tex_vars.push_back(vid);
+                if (it.img_dim == 6u && opts.stage == BS_SMELTER_STAGE_FS) { set_bi(SpvBiSlot::FragCoord); if (opts.multiview) set_bi(SpvBiSlot::ViewIndex); }
+                tex_vars.push_back(vid);
               }
             } else {
               AIR_FAIL("arr_img_type", (uint32_t)it.kind);
@@ -1465,6 +1515,7 @@ bool SpvLowerer::setup_function_signature(LowerCtx &c, uint32_t &out_fn_pos, uin
     /* Build entry return type & outputs via per-stage table */
     ret_ty = mod.ty_void();
     if (!stg_ops.build_outputs(sc)) return false;
+    if (!subpass_rt_in_vars.empty()) sig_bind_subpass_rt_inputs(sc, subpass_rt_in_vars);
     c.fn = mod.add_entry(opts.entry_name, stg_ops.mir_stage, ret_ty, ptypes, pmetas, ometas);
     mod.funcs[c.fn.id].float_ctrl_mask = float_ctrl_mask; if (stg_ops.post_entry) stg_ops.post_entry(sc);
     c.b_ptr = bs_mem::make_unique<Builder>(mod, c.fn);

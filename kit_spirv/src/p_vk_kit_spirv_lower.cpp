@@ -19,6 +19,15 @@ void ret_immediate_void(SpvLowerer &self, LowerCtx &c) {
 }
 
 void ret_defer_or_void(SpvLowerer &self, LowerCtx &c) {
+  if (c.opts.stage == BS_SMELTER_STAGE_FS && c.fs_demote_alloca.valid()) {
+    if (!c.fs_epilog_bb.valid()) {
+      c.fs_epilog_bb = c.b_ptr->new_block();
+      c.pending_rets.push_back(c.fs_epilog_bb);
+    }
+    c.b_ptr->br(c.fs_epilog_bb);
+    c.add_edge(c.cur_bb, c.fs_epilog_bb);
+    return;
+  }
   if (c.out_fields.empty()) {
     self.emit_dealloc_ray_queries(c);
     c.b_ptr->ret_void();
@@ -132,7 +141,9 @@ void emit_fs_sample_mask_prologue(LowerCtx &c, bool early_frag_tests) {
     if (c.out_fields.empty()) b.ret_void();
     else                      b.ret(c.mod.c_zero(c.ret_ty));
   } else {
-    b.discard_fragment(); b.br(cont_bb); c.add_edge(kill_bb, cont_bb);
+    if (c.fs_demote_alloca.valid()) b.store(c.fs_demote_alloca, c.mod.c_i1(true), 1u);
+    else                            b.discard_fragment();
+    b.br(cont_bb); c.add_edge(kill_bb, cont_bb);
   }
   b.set_block(cont_bb);
 }
@@ -260,9 +271,31 @@ void apply_fs_logic_ops(LowerCtx &c, bs_mem::Vec<ValueId> &rt_vals) {
   }
 }
 
+void emit_fs_demote_epilog(LowerCtx &c) {
+  if (!c.fs_demote_alloca.valid()) return;
+  Builder &b = *c.b_ptr;
+  ValueId dem = b.load(c.fs_demote_alloca, 1u);
+  BlockId from_bb = b.current_block();
+  BlockId kill_bb = b.new_block(), done_bb = b.new_block();
+  b.cond_br(dem, kill_bb, done_bb);
+  c.add_edge(from_bb, kill_bb);
+  c.add_edge(from_bb, done_bb);
+  b.set_block(kill_bb);
+  b.discard_fragment();
+  b.br(done_bb);
+  c.add_edge(kill_bb, done_bb);
+  b.set_block(done_bb);
+  c.cur_bb = done_bb;
+}
+
 void epilog_fs(SpvLowerer &self, LowerCtx &c) {
   Module &mod = c.mod;
   Builder &b = *c.b_ptr;
+  if (c.out_fields.empty()) {
+    emit_fs_demote_epilog(c);
+    b.ret_void();
+    return;
+  }
   bs_mem::Vec<ValueId> rt_vals(c.out_fields.size());
   for (size_t fi = 0u; fi < c.out_fields.size(); fi++) {
     auto it = c.fs_out_cls.find((uint32_t)fi);
@@ -291,22 +324,24 @@ void epilog_fs(SpvLowerer &self, LowerCtx &c) {
     }
   }
   apply_fs_logic_ops(c, rt_vals);
+  ValueId ret{};
   if (c.out_fields.size() == 1u) {
-    if (c.has_depth_out && c.out_locs.empty())      b.ret(read_stage_out(c, 0xFFFFFFFDu, mod.c_float(0.0f)));
-    else if (c.has_smask_out && c.out_locs.empty()) b.ret(read_fs_smask(c));
-    else                                            b.ret(rt_vals[0]);
-    return;
+    if (c.has_depth_out && c.out_locs.empty())      ret = read_stage_out(c, 0xFFFFFFFDu, mod.c_float(0.0f));
+    else if (c.has_smask_out && c.out_locs.empty()) ret = read_fs_smask(c);
+    else                                            ret = rt_vals[0];
+  } else {
+    ret = mod.c_undef(c.ret_ty);
+    for (size_t fi = 0u; fi < rt_vals.size(); fi++) {
+      if (rt_vals[fi].valid()) ret = b.insert_val(ret, rt_vals[fi], (uint32_t)fi);
+    }
+    if (c.has_depth_out && c.depth_field != UINT32_MAX) {
+      ret = b.insert_val(ret, read_stage_out(c, 0xFFFFFFFDu, mod.c_float(0.0f)), c.depth_field);
+    }
+    if (c.has_smask_out && c.smask_field != UINT32_MAX) {
+      ret = b.insert_val(ret, read_fs_smask(c), c.smask_field);
+    }
   }
-  ValueId ret = mod.c_undef(c.ret_ty);
-  for (size_t fi = 0u; fi < rt_vals.size(); fi++) {
-    if (rt_vals[fi].valid()) ret = b.insert_val(ret, rt_vals[fi], (uint32_t)fi);
-  }
-  if (c.has_depth_out && c.depth_field != UINT32_MAX) {
-    ret = b.insert_val(ret, read_stage_out(c, 0xFFFFFFFDu, mod.c_float(0.0f)), c.depth_field);
-  }
-  if (c.has_smask_out && c.smask_field != UINT32_MAX) {
-    ret = b.insert_val(ret, read_fs_smask(c), c.smask_field);
-  }
+  emit_fs_demote_epilog(c);
   b.ret(ret);
 }
 
@@ -695,7 +730,11 @@ bool cfg_is_helper(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint32_t, uint32
   if (len < 3u) return false;
   uint32_t rtid = self.words[pos + 1u], rid = self.words[pos + 2u];
   if (rid >= self.id_bound) return false;
-  c.vals[rid] = MVal::scalar(rtid, c.b_ptr->simd_is_helper_thread());
+  ValueId h = c.b_ptr->simd_is_helper_thread();
+  if (c.fs_demote_alloca.valid()) {
+    h = c.b_ptr->binop(Op::Or, h, c.b_ptr->load(c.fs_demote_alloca, 1u));
+  }
+  c.vals[rid] = MVal::scalar(rtid, h);
   return true;
 }
 
@@ -829,6 +868,10 @@ bool cfg_switch(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint32_t, uint32_t 
 }
 
 bool cfg_discard(SpvLowerer &self, LowerCtx &c, uint32_t, uint32_t op, uint32_t, bool in_helper) {
+  if (op == OpDemoteToHelperInvocation && c.fs_demote_alloca.valid()) {
+    c.b_ptr->store(c.fs_demote_alloca, c.mod.c_i1(true), 1u);
+    return true;
+  }
   c.b_ptr->discard_fragment();
   if (op != OpKill && op != OpTerminateInvocation) return true;
   if (c.opts.stage == BS_SMELTER_STAGE_FS && c.active_non_sel_merges.empty()) {
@@ -948,6 +991,55 @@ void scan_img_fence_flags(const SpvLowerer &self, bool &has_read, bool &has_sync
     if (is_spv_img_sync(ins.op)) has_sync = true;
     if (has_read && has_sync) return;
   }
+}
+
+bool is_spv_ptr_val_op(uint16_t op) {
+  return op == OpVariable || op == OpFunctionParameter || op == OpAccessChain ||
+         op == OpInBoundsAccessChain || op == OpPtrAccessChain || op == OpCopyObject ||
+         op == OpBitcast || op == OpSelect || op == OpPhi;
+}
+
+void scan_fs_demote_policy(const SpvLowerer &self, bool &has_demote, bool &has_write_se) {
+  has_demote = false;
+  has_write_se = false;
+  SpvCursor cur;
+  if (!spv_cursor_init(&cur, self.words, self.word_count)) { has_write_se = true; return; }
+  bs_mem::Vec<uint8_t> ptr_local(self.id_bound, 0u);
+  for (uint32_t vid = 0u; vid < self.id_bound; vid++) {
+    if (!self.vars[vid].valid) continue;
+    uint32_t sc = self.vars[vid].sc;
+    if (sc == kScFunction || sc == kScPrivate || sc == kScOutput) ptr_local[vid] = 1u;
+  }
+  SpvInst ins;
+  while (spv_cursor_next(&cur, &ins)) {
+    if (ins.op == OpDemoteToHelperInvocation) { has_demote = true; continue; }
+    if (ins.op == OpImageWrite || is_spv_img_sync(ins.op) || spv_op_is_subgroup(ins.op) ||
+        ins.op == OpIsHelperInvocationEXT || ins.op == OpIsHelperInvocationLegacyEXT ||
+        ins.op == OpCopyMemory || ins.op == OpCopyMemorySized) {
+      has_write_se = true;
+      continue;
+    }
+    if (is_spv_ptr_val_op(ins.op) && ins.len >= 3u) {
+      uint32_t tid = self.words[ins.pos + 1u], rid = self.words[ins.pos + 2u];
+      if (tid < self.id_bound && rid < self.id_bound && self.types[tid].kind == STypeKind::Ptr) {
+        uint32_t sc = self.types[tid].sc;
+        if (sc == kScFunction || sc == kScPrivate || sc == kScOutput) ptr_local[rid] = 1u;
+      }
+    }
+    if (ins.op == OpStore && ins.len >= 3u) {
+      uint32_t dst = self.words[ins.pos + 1u];
+      if (dst >= self.id_bound || ptr_local[dst] == 0u) has_write_se = true;
+    }
+  }
+}
+
+void init_fs_demote_flag(const SpvLowerer &self, LowerCtx &c) {
+  if (c.opts.stage != BS_SMELTER_STAGE_FS || c.embed_mode) return;
+  bool has_demote = false, has_write_se = false;
+  scan_fs_demote_policy(self, has_demote, has_write_se);
+  if (!has_demote || has_write_se) return;
+  c.fs_demote_alloca = c.b_ptr->alloca_entry(c.mod.ty_i1(), 1u);
+  c.b_ptr->store(c.fs_demote_alloca, c.mod.c_i1(false), 1u);
 }
 
 bool cfg_undef(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint32_t, uint32_t len, bool) {
@@ -1251,6 +1343,7 @@ bool SpvLowerer::lower_into(Module &mod, const LowerOpts &opts) {
   if (!setup_function_signature(c, fn_pos, fn_end)) return false;
   if (!emit_pull_vertex_inputs(c)) return false;
   init_var_ptrs_and_locals(c);
+  init_fs_demote_flag(*this, c);
   emit_fs_sample_mask_prologue(c, early_frag_tests);
 
   Builder &b = *c.b_ptr;

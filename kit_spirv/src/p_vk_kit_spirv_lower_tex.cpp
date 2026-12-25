@@ -431,44 +431,6 @@ bool tex_op_sample_dref(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint32_t op
   return true;
 }
 
-ValueId emit_w_steep_pred(LowerCtx &c) {
-  if (c.fragcoord_param == UINT32_MAX) return {};
-  if (c.wsteep_cache_bb == c.cur_bb && c.wsteep_cache_val.valid()) return c.wsteep_cache_val;
-  Module &mod = c.mod;
-  Builder &b = *c.b_ptr;
-  ValueId w = b.extract_elt(b.param(c.fragcoord_param), 3u);
-  ValueId dwx = b.air_unary("air.fabs.f32", b.air_unary("air.dfdx.f32", w, true), true);
-  ValueId dwy = b.air_unary("air.fabs.f32", b.air_unary("air.dfdy.f32", w, true), true);
-  ValueId dw  = b.air_binary("air.fmax.f32", dwx, dwy, true);
-  ValueId res = b.fcmp(FCmpPred::OGt, dw, b.binop(Op::FMul, w, mod.c_float(0.01f)));
-  c.wsteep_cache_bb = c.cur_bb;
-  c.wsteep_cache_val = res;
-  return res;
-}
-
-ValueId emit_grad_diverged_pred(LowerCtx &c, uint32_t nc,
-                                ValueId dx, ValueId dy, ValueId dx_alt, ValueId dy_alt) {
-  Module &mod = c.mod;
-  Builder &b = *c.b_ptr;
-  ValueId ddx = b.binop(Op::FSub, dx, dx_alt);
-  ValueId ddy = b.binop(Op::FSub, dy, dy_alt);
-  ValueId max_m{}, max_d{};
-  for (uint32_t k = 0u; k < nc; k++) {
-    ValueId adx = b.air_unary("air.fabs.f32", b.extract_elt(dx, k), true);
-    ValueId ady = b.air_unary("air.fabs.f32", b.extract_elt(dy, k), true);
-    ValueId mk  = b.air_binary("air.fmax.f32", adx, ady, true);
-    ValueId addx = b.air_unary("air.fabs.f32", b.extract_elt(ddx, k), true);
-    ValueId addy = b.air_unary("air.fabs.f32", b.extract_elt(ddy, k), true);
-    ValueId dk   = b.air_binary("air.fmax.f32", addx, addy, true);
-    max_m = (k == 0u) ? mk : b.air_binary("air.fmax.f32", max_m, mk, true);
-    max_d = (k == 0u) ? dk : b.air_binary("air.fmax.f32", max_d, dk, true);
-  }
-  ValueId ref = b.binop(Op::FAdd, b.binop(Op::FMul, max_m, mod.c_float(0.03f)), mod.c_float(1e-7f));
-  ValueId gdiv = b.fcmp(FCmpPred::OGt, max_d, ref);
-  ValueId wsteep = emit_w_steep_pred(c);
-  return b.simd_any(wsteep.valid() ? b.binop(Op::Or, gdiv, wsteep) : gdiv);
-}
-
 ValueId eval_interp_axis_grad(LowerCtx &c, const LowerCtx::InterpOrigin &orig, uint32_t nc,
                               ValueId off_hi, ValueId off_lo) {
   Module &mod = c.mod;
@@ -510,56 +472,65 @@ void repair_merged_quad_grad(LowerCtx &c, const LowerCtx::InterpOrigin *orig, ui
   ValueId eq_d  = b.icmp(ICmpPred::Eq, pid, pd);
   ValueId row_ok = b.binop(Op::And, eq_y, eq_d);
   ValueId col_ok = b.binop(Op::And, eq_x, eq_d);
-  out_dx = b.select(b.binop(Op::And, neq_x, row_ok), dx_alt, dx);
-  out_dy = b.select(b.binop(Op::And, neq_y, col_ok), dy_alt, dy);
+  ValueId fast_dx = b.select(b.binop(Op::And, neq_x, row_ok), dx_alt, dx);
+  ValueId fast_dy = b.select(b.binop(Op::And, neq_y, col_ok), dy_alt, dy);
+  out_dx = fast_dx;
+  out_dy = fast_dy;
   if (orig && orig->param_idx != UINT32_MAX) {
     ValueId x_bad = b.binop(Op::And, neq_x, b.binop(Op::Xor, row_ok, mod.c_i1(true)));
     ValueId y_bad = b.binop(Op::And, neq_y, b.binop(Op::Xor, col_ok, mod.c_i1(true)));
+    ValueId any_bad = b.binop(Op::Or, x_bad, y_bad);
+    TypeId gty = mod.value_type(fast_dx);
+    BlockId from_bb = b.current_block();
+    BlockId slow_bb = b.new_block();
+    BlockId mg_bb   = b.new_block();
+    b.cond_br(any_bad, slow_bb, mg_bb);
+    c.add_edge(from_bb, slow_bb);
+    c.add_edge(from_bb, mg_bb);
+    b.set_block(slow_bb);
+    c.cur_bb = slow_bb;
     ValueId p50 = mod.c_float(0.5f), p75 = mod.c_float(0.75f), p25 = mod.c_float(0.25f);
     ValueId pdx = eval_interp_axis_grad(c, *orig, nc, b.make_f2(p75, p50), b.make_f2(p25, p50));
     ValueId pdy = eval_interp_axis_grad(c, *orig, nc, b.make_f2(p50, p75), b.make_f2(p50, p25));
-    out_dx = b.select(x_bad, pdx, out_dx);
-    out_dy = b.select(y_bad, pdy, out_dy);
+    ValueId slow_dx = b.select(x_bad, pdx, fast_dx);
+    ValueId slow_dy = b.select(y_bad, pdy, fast_dy);
+    BlockId slow_end = b.current_block();
+    b.br(mg_bb);
+    c.add_edge(slow_end, mg_bb);
+    b.set_block(mg_bb);
+    c.cur_bb = mg_bb;
+    out_dx = b.phi(gty, {{fast_dx, from_bb}, {slow_dx, slow_end}});
+    out_dy = b.phi(gty, {{fast_dy, from_bb}, {slow_dy, slow_end}});
   }
 }
 
 ValueId emit_sample_implicit_guarded(LowerCtx &c, const MVal &si, uint32_t eff_dim,
-                                     ValueId c_coord, ValueId slice, ValueId off_v,
+                                     ValueId c_coord, ValueId slice,
                                      const LowerCtx::InterpOrigin *orig,
                                      const ImgOpArgs &iops) {
   Module &mod = c.mod;
   Builder &b = *c.b_ptr;
   const uint32_t nc = (eff_dim == 1u) ? 2u : 3u;
   const char *vsuf = (nc == 3u) ? "v3f32" : "v2f32";
-  ValueId dx, dy, dx_alt, dy_alt, diverged;
-  if (c.grad_cache_bb == c.cur_bb && c.grad_cache_coord == c_coord && c.grad_cache_div.valid()) {
-    dx = c.grad_cache_dx; dy = c.grad_cache_dy;
-    dx_alt = c.grad_cache_dx_alt; dy_alt = c.grad_cache_dy_alt;
-    diverged = c.grad_cache_div;
-  } else {
-    dx = b.air_unary(bs_mem::Str("air.dfdx.") + vsuf, c_coord, true);
-    dy = b.air_unary(bs_mem::Str("air.dfdy.") + vsuf, c_coord, true);
-    dx_alt = b.quad_shuffle_xor(vsuf, dx, mod.c_i16(2));
-    dy_alt = b.quad_shuffle_xor(vsuf, dy, mod.c_i16(1));
-    diverged = emit_grad_diverged_pred(c, nc, dx, dy, dx_alt, dy_alt);
-  }
-  BlockId entry_bb = c.cur_bb;
-  BlockId fast_bb  = b.new_block();
-  BlockId grad_bb  = b.new_block();
-  BlockId merge_bb = b.new_block();
-  b.cond_br(diverged, grad_bb, fast_bb);
-  c.add_edge(entry_bb, grad_bb);
-  c.add_edge(entry_bb, fast_bb);
-
-  b.set_block(fast_bb);
-  ValueId v_fast = b.sample_tex_generic(eff_dim, si.img_arrayed, si.img_elem_kind, si.img_val, si.smp_val,
-                                        c_coord, slice, iops.has_off, off_v, false, iops.lod_or_bias, iops.min_lod);
-  b.br(merge_bb);
-  c.add_edge(fast_bb, merge_bb);
-
-  b.set_block(grad_bb);
+  const uint32_t orig_param = orig ? orig->param_idx : UINT32_MAX;
   ValueId rdx, rdy;
-  repair_merged_quad_grad(c, orig, nc, dx, dy, dx_alt, dy_alt, rdx, rdy);
+  if (c.grad_cache_bb == c.cur_bb && c.grad_cache_coord == c_coord &&
+      c.grad_cache_orig_param == orig_param &&
+      c.grad_cache_dx.valid() && c.grad_cache_dy.valid()) {
+    rdx = c.grad_cache_dx;
+    rdy = c.grad_cache_dy;
+  } else {
+    ValueId dx = b.air_unary(bs_mem::Str("air.dfdx.") + vsuf, c_coord, true);
+    ValueId dy = b.air_unary(bs_mem::Str("air.dfdy.") + vsuf, c_coord, true);
+    ValueId dx_alt = b.quad_shuffle_xor(vsuf, dx, mod.c_i16(2));
+    ValueId dy_alt = b.quad_shuffle_xor(vsuf, dy, mod.c_i16(1));
+    repair_merged_quad_grad(c, orig, nc, dx, dy, dx_alt, dy_alt, rdx, rdy);
+    c.grad_cache_bb = c.cur_bb;
+    c.grad_cache_coord = c_coord;
+    c.grad_cache_orig_param = orig_param;
+    c.grad_cache_dx = rdx;
+    c.grad_cache_dy = rdy;
+  }
   TypeId cty = mod.value_type(c_coord);
   ValueId gdx = b.binop(Op::FSub, mod.c_zero(cty), rdx);
   ValueId gdy = b.binop(Op::FSub, mod.c_zero(cty), rdy);
@@ -570,18 +541,8 @@ ValueId emit_sample_implicit_guarded(LowerCtx &c, const MVal &si, uint32_t eff_d
     gdy = b.binop(Op::FMul, gdy, scv);
   }
   ValueId g_off = (eff_dim == 2u) ? iops.off_i3 : iops.off_i2;
-  ValueId v_grad = b.sample_grad(eff_dim, si.img_arrayed, si.img_val, si.smp_val,
-                                 c_coord, slice, gdx, gdy, iops.min_lod, g_off, si.img_elem_kind);
-  b.br(merge_bb);
-  c.add_edge(grad_bb, merge_bb);
-
-  b.set_block(merge_bb);
-  c.cur_bb = merge_bb;
-  c.grad_cache_bb = merge_bb; c.grad_cache_coord = c_coord;
-  c.grad_cache_dx = dx; c.grad_cache_dy = dy;
-  c.grad_cache_dx_alt = dx_alt; c.grad_cache_dy_alt = dy_alt;
-  c.grad_cache_div = diverged;
-  return b.phi(mod.value_type(v_fast), {{v_fast, fast_bb}, {v_grad, grad_bb}});
+  return b.sample_grad(eff_dim, si.img_arrayed, si.img_val, si.smp_val,
+                       c_coord, slice, gdx, gdy, iops.min_lod, g_off, si.img_elem_kind);
 }
 
 ValueId emit_sample_regular(const SpvLowerer &self, LowerCtx &c, const MVal &si, uint32_t rtid,
@@ -626,7 +587,7 @@ ValueId emit_sample_regular(const SpvLowerer &self, LowerCtx &c, const MVal &si,
   if (!is_exp && c.opts.stage == BS_SMELTER_STAGE_FS && c.cur_bb.valid() &&
       (si.img_dim == 1u || si.img_dim == 2u || si.img_dim == 3u) &&
       mod.value_type(c_coord) == ((eff_dim == 1u) ? mod.ty_f2() : mod.ty_f3())) {
-    return emit_sample_implicit_guarded(c, si, eff_dim, c_coord, slice, off_v, orig, iops);
+    return emit_sample_implicit_guarded(c, si, eff_dim, c_coord, slice, orig, iops);
   }
   return b.sample_tex_generic(eff_dim, si.img_arrayed, si.img_elem_kind, si.img_val, si.smp_val,
                               c_coord, slice, iops.has_off, off_v, is_exp, iops.lod_or_bias, iops.min_lod);
@@ -767,6 +728,13 @@ bool tex_op_read(SpvLowerer &self, LowerCtx &c, uint32_t pos, uint32_t, uint32_t
   if (rid >= self.id_bound || iid >= self.id_bound || cid >= self.id_bound) return false;
   const MVal &img = c.vals[iid], &coord = c.vals[cid];
   if (!img.valid || !img.v.valid() || !coord.valid || !coord.v.valid()) return false;
+  if (img.is_subpass_rt_in) {
+    ValueId rv = img.v;
+    TypeId want_ty = (img.img_elem_kind != 0u) ? mod.ty_i4() : mod.ty_f4();
+    if (mod.value_type(rv) != want_ty) rv = b.cast(Op::BitCast, rv, want_ty);
+    c.vals[rid] = MVal::scalar(rtid, trim_tex_result(mod, b, self.types, rtid, img.img_elem_kind, rv));
+    return true;
+  }
   ImgOpArgs iops;
   constexpr uint32_t kReadMask = 0x02u | 0x08u | 0x10u | 0x40u | 0x200u | 0x400u | 0x800u | 0x1000u | 0x2000u | 0x4000u;
   if (!decode_img_operands(self, c, pos, len, 5u, kReadMask, false, "img_read_op", iops)) return false;
