@@ -98,6 +98,8 @@ typedef struct ps_replay_ctx {
 typedef struct ps_sim_state {
     uint32_t  pso;
     uint32_t  vgpso;
+    uint32_t  pso_flags;
+    uint32_t  ib_base_off;
     uint32_t  prim_type;
     uint8_t   vk_topo;
     uint8_t   is_tess;
@@ -909,6 +911,9 @@ static void ps_init_scan_state(vk_pass_prescan_t *ps, const vk_pass_prescan_in_t
 
     sim->pso       = g->cur_pso_slot;
     sim->vgpso     = g->cur_vgpso_id;
+    sim->pso_flags = p_vk_gfx_pipes_phys_flags(ps->d.pso, sim->pso);
+    sim->ib_base_off = (BS_BUF_ID_IS_VALID(g->ib_buf) && g->ib_byte_offset >= g->ib_rel_off)
+        ? (g->ib_byte_offset - g->ib_rel_off) : 0u;
     sim->has_cur_hg = (sim->vgpso != 0u)
         ? (uint8_t)p_vk_gfx_pipes_get_scan_info(ps->d.pso, sim->vgpso, &sim->cur_hg) : 0u;
     sim->prim_type = g->cur_prim_type;
@@ -1034,10 +1039,10 @@ static void ps_apply_bind_ds(const vk_pass_prescan_t *ps, const vk_cmd_bind_ds_h
         uint32_t did  = sids[si];
         if (sidx < 8u && !sim->saw_user_draw) out->sim_ds_override_mask |= (1u << sidx);
         vk_pass_hazards_mark_ds_reads(ps->d.hazards, &out->pass_read_tex, did);
-        if (p_vk_descriptors_ds_is_bindless(ps->d.desc, did)) out->pass_reads_unknown_tex = 1;
+        int is_bl = p_vk_descriptors_ds_is_bindless(ps->d.desc, did);
+        if (is_bl) out->pass_reads_unknown_tex = 1;
         if (!out->pass_has_tex_hazard &&
-            (p_vk_descriptors_ds_is_bindless(ps->d.desc, did) ||
-             vk_pass_hazards_ds_has_dirty_tex(ps->d.hazards, did))) {
+            (is_bl || vk_pass_hazards_ds_has_dirty_tex(ps->d.hazards, did))) {
             out->pass_has_tex_hazard = 1;
         }
     }
@@ -1048,14 +1053,20 @@ static void ps_apply_bind_pipe(const vk_pass_prescan_t *ps, const vk_cmd_bind_pi
                                ps_sim_state_t *sim, vk_pass_scan_result_t *out) {
     if (bp_cmd->is_compute) return;
     vk_gpso_scan_info_t hg;
-    if (!p_vk_gfx_pipes_get_scan_info(ps->d.pso, bp_cmd->pso_slot, &hg)) {
+    if (in_sub_pass && sim->has_cur_hg && bp_cmd->pso_slot == sim->vgpso) {
+        hg = sim->cur_hg;
+    } else if (!p_vk_gfx_pipes_get_scan_info(ps->d.pso, bp_cmd->pso_slot, &hg)) {
         if (in_sub_pass) {
             sim->dtest = 1u; sim->dwrite = 1u; sim->dbounds = 1u; sim->cur_sc_valid = 0u;
             sim->vgpso = bp_cmd->pso_slot; sim->has_cur_hg = 0u;
         }
         return;
     }
-    sim->pso       = hg.phys_slot ? hg.phys_slot : 0xFFFFu;
+    uint32_t new_pso = hg.phys_slot ? hg.phys_slot : 0xFFFFu;
+    if (new_pso != sim->pso) {
+        sim->pso       = new_pso;
+        sim->pso_flags = p_vk_gfx_pipes_phys_flags(ps->d.pso, new_pso);
+    }
     if (!(hg.dyn_state_mask & VK_WIRE_DYN_PRIMITIVE_TOPOLOGY)) {
         sim->prim_type = hg.prim_type;
         sim->vk_topo   = hg.vk_topo;
@@ -1134,10 +1145,14 @@ static void ps_apply_dyn_state(const vk_cmd_set_dyn_state_t *ds_cmd, int in_sub_
 
 static void ps_apply_bind_ib(const vk_pass_prescan_t *ps, const vk_cmd_bind_ib_t *ibc,
                              int in_first_pass, ps_sim_state_t *sim, vk_pass_scan_result_t *out) {
-    uint32_t ib_boff = 0u;
-    sim->ib_buf       = ps_resolve_buf(ps, ibc->slot, ibc->gen, &ib_boff);
-    sim->ib_slot      = ibc->slot;
-    sim->ib_gen       = ibc->gen;
+    uint32_t ib_boff = sim->ib_base_off;
+    if (ibc->slot != sim->ib_slot || ibc->gen != sim->ib_gen || !BS_BUF_ID_IS_VALID(sim->ib_buf)) {
+        ib_boff = 0u;
+        sim->ib_buf      = ps_resolve_buf(ps, ibc->slot, ibc->gen, &ib_boff);
+        sim->ib_slot     = ibc->slot;
+        sim->ib_gen      = ibc->gen;
+        sim->ib_base_off = ib_boff;
+    }
     sim->ib_off       = ibc->byte_offset + ib_boff;
     sim->ib_u32       = (ibc->index_type == 1u) ? 1u : 0u;
     sim->ib_vbuf      = ibc->slot;
@@ -1259,7 +1274,7 @@ static void ps_apply_draw_cmd(vk_pass_prescan_t *ps, const vk_pass_prescan_in_t 
 
     int has_hg_cur = (int)sim->has_cur_hg;
     const vk_gpso_scan_info_t *hg_cur_ptr = &sim->cur_hg;
-    uint32_t sim_pflags = p_vk_gfx_pipes_phys_flags(ps->d.pso, sim->pso);
+    uint32_t sim_pflags = sim->pso_flags;
     if (in_first_pass && !out->saw_any_draw) {
         ps_check_first_draw_fullscreen(in, sh, sim, has_hg_cur, hg_cur_ptr, sim_pflags, out);
     }
@@ -1330,11 +1345,9 @@ static int ps_scan_in_pass_cmd(vk_pass_prescan_t *ps, const vk_pass_prescan_in_t
 
 static void ps_apply_bind_vb(const vk_pass_prescan_t *ps, const vk_cmd_bind_vb_t *vbc,
                              int in_first_pass, ps_sim_state_t *sim, vk_pass_scan_result_t *out) {
-    if (vbc->binding != 0u) return;
-    if (in_first_pass && !out->saw_any_draw) {
-        out->cc_vb0_vbuf = vbc->slot;
-        out->cc_vb0_off  = vbc->byte_offset;
-    }
+    if (!in_first_pass || out->saw_any_draw || vbc->binding != 0u) return;
+    out->cc_vb0_vbuf = vbc->slot;
+    out->cc_vb0_off  = vbc->byte_offset;
     vk_mem_vbuf_info_t vbi;
     sim->vb0_fs = (ps->d.mm && vbc->byte_offset == 0u &&
                    p_vk_kit_buffer_vbuf_get_info(ps->d.mm, vbc->slot, &vbi) &&
