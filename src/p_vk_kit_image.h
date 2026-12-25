@@ -56,27 +56,16 @@ void               p_vk_kit_image_retire_up_to(p_vk_kit_image_t *pool, uint64_t 
 uint32_t           p_vk_kit_image_owner(const p_vk_kit_image_t *pool, uint32_t ps);
 void               p_vk_kit_image_set_id(p_vk_kit_image_t *pool, uint32_t ps, uint32_t gen,
                                            bs_tex_id tid, uint64_t retire_serial);
+void               p_vk_kit_image_bind_borrowed_id(p_vk_kit_image_t *pool, uint32_t ps, uint32_t gen,
+                                                   bs_tex_id tid, uint64_t retire_serial);
+void               p_vk_kit_image_unbind_borrowed_id(p_vk_kit_image_t *pool, uint32_t ps,
+                                                     uint64_t retire_serial);
 void               p_vk_kit_image_destroy_id(p_vk_kit_image_t *pool, uint32_t ps, uint32_t gen,
                                                uint64_t retire_serial);
 bs_tex_id          p_vk_kit_image_resolve_id(const p_vk_kit_image_t *pool, uint32_t ps, uint32_t gen);
 uint8_t            p_vk_kit_image_tex_kind(const p_vk_kit_image_t *pool, uint32_t ps, uint32_t gen);
 bs_tex_id          p_vk_kit_image_get_blit_2da_view(p_vk_kit_image_t *pool, uint32_t ps, uint32_t gen,
                                                     uint32_t mtl_fmt, uint32_t mips, uint32_t layers);
-int                p_vk_kit_image_ensure_resolve_tmp(p_vk_kit_image_t *pool, uint32_t slot,
-                                                     uint32_t w, uint32_t h, uint32_t mtl_fmt,
-                                                     uint64_t retire_serial, uint32_t *out_gen);
-int                p_vk_kit_image_ensure_3d_stage(p_vk_kit_image_t *pool, uint32_t idx,
-                                                  uint32_t w, uint32_t h, uint32_t layers,
-                                                  uint32_t mtl_fmt, uint32_t samples,
-                                                  uint64_t retire_serial,
-                                                  uint32_t *out_slot, uint32_t *out_gen);
-int                p_vk_kit_image_ensure_fb_stage(p_vk_kit_image_t *pool,
-                                                  const uint32_t *excl_slots, uint32_t excl_cnt,
-                                                  uint32_t w, uint32_t h,
-                                                  uint32_t mips, uint32_t layers, uint32_t mtl_fmt,
-                                                  uint32_t samples, uint32_t tex_type,
-                                                  uint64_t retire_serial,
-                                                  uint32_t *out_slot, uint32_t *out_gen);
 void               p_vk_kit_image_get_stats(const p_vk_kit_image_t *pool,
                                               p_vk_kit_image_stats_t *out);
 

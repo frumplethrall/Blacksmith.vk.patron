@@ -19,7 +19,6 @@
 #define VK_PHYS_T2_START   P_VK_SLOT_TEX_T2_BASE
 #define VK_PHYS_T2_END     P_VK_SLOT_TEX_T2_MAX
 #define VK_PHYS_SLOT_CAP      65536u
-#define VK_FB_STAGE_CACHE_CAP 16u
 
 struct p_vk_kit_image {
     p_vk_kit_image_deps_t d;
@@ -30,6 +29,7 @@ struct p_vk_kit_image {
     bs_tex_id              *tex_ids;   /* Option A bs_tex_id table covering T1, internal & T2 slots */
     bs_tex_id              *blit_2da_views; /* Lazy zero-copy Cube/CubeArray -> 2DArray blit views */
     uint32_t               *id_gens;
+    uint8_t                *borrowed;  /* 1 = handle owned externally (e.g. Anvil placement heap) */
     uint32_t                t2_hi;
     uint32_t                retired_cnt;
     uint32_t                t1_cursor;
@@ -42,18 +42,6 @@ struct p_vk_kit_image {
     uint64_t                t2_min_retire_f;
     uint32_t                t2_evictions;
     uint32_t                t2_alloc_fails;
-    uint32_t                res_tmp_gen;
-    uint32_t                res_tmp_w;
-    uint32_t                res_tmp_h;
-    uint32_t                res_tmp_fmt;
-    struct {
-        uint32_t slot, gen, w, h, layers, fmt, samples;
-    } stage3d[8];
-    struct {
-        uint32_t slot, gen, w, h, mips, layers, fmt, samples, tex_type;
-        uint64_t last_use;
-    } fb_stage[VK_FB_STAGE_CACHE_CAP];
-    uint64_t fb_stage_seq;
 };
 
 int p_vk_kit_image_valid(uint32_t ps) {
@@ -77,7 +65,8 @@ p_vk_kit_image_t *p_vk_kit_image_create(const p_vk_kit_image_deps_t *deps) {
     p->retire_f  = (uint64_t *)bs_mem_host_calloc(NULL, VK_PHYS_SLOT_CAP, sizeof(uint64_t));
     p->tex_ids   = (bs_tex_id *)bs_mem_host_calloc(NULL, VK_PHYS_SLOT_CAP, sizeof(bs_tex_id));
     p->id_gens   = (uint32_t *)bs_mem_host_calloc(NULL, VK_PHYS_SLOT_CAP, sizeof(uint32_t));
-    if (!p->state || !p->gen || !p->owner || !p->retire_f || !p->tex_ids || !p->id_gens) {
+    p->borrowed  = (uint8_t *)bs_mem_host_calloc(NULL, VK_PHYS_SLOT_CAP, sizeof(uint8_t));
+    if (!p->state || !p->gen || !p->owner || !p->retire_f || !p->tex_ids || !p->id_gens || !p->borrowed) {
         p_vk_kit_image_destroy(p);
         return NULL;
     }
@@ -91,9 +80,10 @@ void p_vk_kit_image_destroy(p_vk_kit_image_t *p) {
         for (uint32_t ps = 1u; ps < VK_PHYS_SLOT_CAP; ps++) {
             bs_tex_id tid = p->tex_ids[ps];
             if (BS_TEX_ID_IS_VALID(tid)) {
-                rs->vt->destroy_tex(rs->res, tid, 0ull);
+                if (!p->borrowed || !p->borrowed[ps]) rs->vt->destroy_tex(rs->res, tid, 0ull);
                 p->tex_ids[ps] = (bs_tex_id){ 0ull };
                 if (p->id_gens) p->id_gens[ps] = 0u;
+                if (p->borrowed) p->borrowed[ps] = 0u;
             }
         }
     }
@@ -114,6 +104,7 @@ void p_vk_kit_image_destroy(p_vk_kit_image_t *p) {
     bs_mem_host_free(NULL, p->tex_ids);
     bs_mem_host_free(NULL, p->blit_2da_views);
     bs_mem_host_free(NULL, p->id_gens);
+    bs_mem_host_free(NULL, p->borrowed);
     bs_mem_host_free(NULL, p);
 }
 
@@ -362,14 +353,43 @@ void p_vk_kit_image_set_id(p_vk_kit_image_t *p, uint32_t ps, uint32_t gen,
                              bs_tex_id tid, uint64_t retire_serial) {
     if (!p || !p->tex_ids || !p->id_gens || ps == 0u || ps >= VK_PHYS_SLOT_CAP) return;
     bs_tex_id old = { __atomic_load_n(&p->tex_ids[ps].raw, __ATOMIC_ACQUIRE) };
+    uint8_t was_borrowed = p->borrowed ? p->borrowed[ps] : 0u;
     if (old.raw != tid.raw) pp_clear_blit_view(p, ps, retire_serial);
-    if (BS_TEX_ID_IS_VALID(old) && old.raw != tid.raw &&
+    if (BS_TEX_ID_IS_VALID(old) && old.raw != tid.raw && !was_borrowed &&
         p->d.res_svc && p->d.res_svc->vt && p->d.res_svc->vt->destroy_tex) {
         p->d.res_svc->vt->destroy_tex(p->d.res_svc->res, old, retire_serial);
     }
+    if (p->borrowed) p->borrowed[ps] = 0u;
     uint32_t g = BS_TEX_ID_IS_VALID(tid) ? (gen ? gen : 1u) : 0u;
     __atomic_store_n(&p->id_gens[ps], g, __ATOMIC_RELEASE);
     __atomic_store_n(&p->tex_ids[ps].raw, tid.raw, __ATOMIC_RELEASE);
+}
+
+void p_vk_kit_image_bind_borrowed_id(p_vk_kit_image_t *p, uint32_t ps, uint32_t gen,
+                                     bs_tex_id tid, uint64_t retire_serial) {
+    if (!p || !p->tex_ids || !p->id_gens || !p->borrowed || ps == 0u || ps >= VK_PHYS_SLOT_CAP) return;
+    bs_tex_id old = { __atomic_load_n(&p->tex_ids[ps].raw, __ATOMIC_ACQUIRE) };
+    uint8_t was_borrowed = p->borrowed[ps];
+    if (old.raw != tid.raw) {
+        pp_clear_blit_view(p, ps, retire_serial);
+        if (BS_TEX_ID_IS_VALID(old) && !was_borrowed &&
+            p->d.res_svc && p->d.res_svc->vt && p->d.res_svc->vt->destroy_tex) {
+            p->d.res_svc->vt->destroy_tex(p->d.res_svc->res, old, retire_serial);
+        }
+    }
+    p->borrowed[ps] = BS_TEX_ID_IS_VALID(tid) ? 1u : 0u;
+    uint32_t g = BS_TEX_ID_IS_VALID(tid) ? (gen ? gen : 1u) : 0u;
+    __atomic_store_n(&p->id_gens[ps], g, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->tex_ids[ps].raw, tid.raw, __ATOMIC_RELEASE);
+}
+
+void p_vk_kit_image_unbind_borrowed_id(p_vk_kit_image_t *p, uint32_t ps, uint64_t retire_serial) {
+    if (!p || !p->tex_ids || !p->id_gens || !p->borrowed || ps == 0u || ps >= VK_PHYS_SLOT_CAP) return;
+    if (!p->borrowed[ps]) return;
+    pp_clear_blit_view(p, ps, retire_serial);
+    p->borrowed[ps] = 0u;
+    __atomic_store_n(&p->tex_ids[ps].raw, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->id_gens[ps], 0u, __ATOMIC_RELEASE);
 }
 
 void p_vk_kit_image_destroy_id(p_vk_kit_image_t *p, uint32_t ps, uint32_t gen,
@@ -379,10 +399,12 @@ void p_vk_kit_image_destroy_id(p_vk_kit_image_t *p, uint32_t ps, uint32_t gen,
     if (!BS_TEX_ID_IS_VALID(old)) return;
     uint32_t cur_g = __atomic_load_n(&p->id_gens[ps], __ATOMIC_ACQUIRE);
     if (gen != 0u && cur_g != gen) return;
+    uint8_t was_borrowed = p->borrowed ? p->borrowed[ps] : 0u;
+    if (p->borrowed) p->borrowed[ps] = 0u;
     pp_clear_blit_view(p, ps, retire_serial);
     __atomic_store_n(&p->tex_ids[ps].raw, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&p->id_gens[ps], 0u, __ATOMIC_RELEASE);
-    if (p->d.res_svc && p->d.res_svc->vt && p->d.res_svc->vt->destroy_tex) {
+    if (!was_borrowed && p->d.res_svc && p->d.res_svc->vt && p->d.res_svc->vt->destroy_tex) {
         p->d.res_svc->vt->destroy_tex(p->d.res_svc->res, old, retire_serial);
     }
 }
@@ -439,140 +461,6 @@ bs_tex_id p_vk_kit_image_get_blit_2da_view(p_vk_kit_image_t *p, uint32_t ps, uin
         __atomic_store_n(&p->blit_2da_views[ps].raw, vid.raw, __ATOMIC_RELEASE);
     }
     return vid;
-}
-
-int p_vk_kit_image_ensure_resolve_tmp(p_vk_kit_image_t *p, uint32_t slot,
-                                      uint32_t w, uint32_t h, uint32_t mtl_fmt,
-                                      uint64_t retire_serial, uint32_t *out_gen) {
-    if (!p || !p->d.res_svc || !p->d.res_svc->vt || !p->d.res_svc->vt->create_tex ||
-        slot == 0u || slot >= VK_PHYS_SLOT_CAP || w == 0u || h == 0u || mtl_fmt == 0u) {
-        return 0;
-    }
-    if (p->res_tmp_gen == 0u || p->res_tmp_w != w || p->res_tmp_h != h || p->res_tmp_fmt != mtl_fmt) {
-        uint32_t new_gen = p->res_tmp_gen + 1u;
-        if (new_gen == 0u) new_gen = 1u;
-        bs_core_texture_desc_t td = { slot, new_gen, w, h, mtl_fmt, 1u, 1u, 1u | 2u };
-        bs_tex_id tid = p->d.res_svc->vt->create_tex(p->d.res_svc->res, &td);
-        if (!BS_TEX_ID_IS_VALID(tid)) return 0;
-        p_vk_kit_image_set_id(p, slot, new_gen, tid, retire_serial);
-        p->res_tmp_gen = new_gen;
-        p->res_tmp_w   = w;
-        p->res_tmp_h   = h;
-        p->res_tmp_fmt = mtl_fmt;
-    }
-    if (out_gen) *out_gen = p->res_tmp_gen;
-    return 1;
-}
-
-int p_vk_kit_image_ensure_3d_stage(p_vk_kit_image_t *p, uint32_t idx,
-                                   uint32_t w, uint32_t h, uint32_t layers,
-                                   uint32_t mtl_fmt, uint32_t samples,
-                                   uint64_t retire_serial,
-                                   uint32_t *out_slot, uint32_t *out_gen) {
-    if (!p || idx >= 8u || !p->d.res_svc || !p->d.res_svc->vt || !p->d.res_svc->vt->create_tex ||
-        w == 0u || h == 0u || layers < 2u || layers > 2048u || mtl_fmt == 0u) {
-        return 0;
-    }
-    uint32_t sc = samples ? samples : 1u;
-    if (p->stage3d[idx].slot == 0u) {
-        uint32_t g = 0u;
-        uint32_t sl = p_vk_kit_image_alloc(p, 1, 0u, retire_serial, &g);
-        if (sl == 0u) return 0;
-        p->stage3d[idx].slot = sl;
-    }
-    if (p->stage3d[idx].gen == 0u || p->stage3d[idx].w != w || p->stage3d[idx].h != h ||
-        p->stage3d[idx].layers != layers || p->stage3d[idx].fmt != mtl_fmt ||
-        p->stage3d[idx].samples != sc) {
-        uint32_t sl = p->stage3d[idx].slot;
-        uint32_t ng = p_vk_kit_image_next_gen(p, sl);
-        uint32_t uf = (1u | 2u) | (1u << 8) | ((layers & 0xFFFFu) << 16);
-        bs_core_texture_desc_t td = { sl, ng, w, h, mtl_fmt, 1u, sc, uf };
-        bs_tex_id tid = p->d.res_svc->vt->create_tex(p->d.res_svc->res, &td);
-        if (!BS_TEX_ID_IS_VALID(tid)) return 0;
-        p_vk_kit_image_set_id(p, sl, ng, tid, retire_serial);
-        p->stage3d[idx].gen     = ng;
-        p->stage3d[idx].w       = w;
-        p->stage3d[idx].h       = h;
-        p->stage3d[idx].layers  = layers;
-        p->stage3d[idx].fmt     = mtl_fmt;
-        p->stage3d[idx].samples = sc;
-    }
-    if (out_slot) *out_slot = p->stage3d[idx].slot;
-    if (out_gen)  *out_gen  = p->stage3d[idx].gen;
-    return 1;
-}
-
-static int pp_slot_in_list(uint32_t slot, const uint32_t *excl, uint32_t excl_cnt) {
-    if (slot == 0u || !excl) return 0;
-    for (uint32_t i = 0u; i < excl_cnt; i++) {
-        if (excl[i] == slot) return 1;
-    }
-    return 0;
-}
-
-int p_vk_kit_image_ensure_fb_stage(p_vk_kit_image_t *p,
-                                   const uint32_t *excl_slots, uint32_t excl_cnt,
-                                   uint32_t w, uint32_t h,
-                                   uint32_t mips, uint32_t layers, uint32_t mtl_fmt,
-                                   uint32_t samples, uint32_t tex_type,
-                                   uint64_t retire_serial,
-                                   uint32_t *out_slot, uint32_t *out_gen) {
-    if (!p || !p->d.res_svc || !p->d.res_svc->vt || !p->d.res_svc->vt->create_tex ||
-        w == 0u || h == 0u || mtl_fmt == 0u) {
-        return 0;
-    }
-    uint32_t sc = samples ? samples : 1u;
-    uint32_t ml = mips ? mips : 1u;
-    uint32_t ly = layers ? layers : 1u;
-    for (uint32_t i = 0u; i < VK_FB_STAGE_CACHE_CAP; i++) {
-        if (p->fb_stage[i].slot == 0u || p->fb_stage[i].gen == 0u) continue;
-        if (pp_slot_in_list(p->fb_stage[i].slot, excl_slots, excl_cnt)) continue;
-        if (p->fb_stage[i].w == w && p->fb_stage[i].h == h &&
-            p->fb_stage[i].mips == ml && p->fb_stage[i].layers == ly &&
-            p->fb_stage[i].fmt == mtl_fmt && p->fb_stage[i].samples == sc &&
-            p->fb_stage[i].tex_type == tex_type) {
-            p->fb_stage[i].last_use = ++p->fb_stage_seq;
-            if (out_slot) *out_slot = p->fb_stage[i].slot;
-            if (out_gen)  *out_gen  = p->fb_stage[i].gen;
-            return 1;
-        }
-    }
-    uint32_t pick = VK_FB_STAGE_CACHE_CAP;
-    uint64_t best_use = UINT64_MAX;
-    for (uint32_t i = 0u; i < VK_FB_STAGE_CACHE_CAP; i++) {
-        if (p->fb_stage[i].slot == 0u) { pick = i; break; }
-        if (pp_slot_in_list(p->fb_stage[i].slot, excl_slots, excl_cnt)) continue;
-        if (p->fb_stage[i].last_use < best_use) {
-            best_use = p->fb_stage[i].last_use;
-            pick = i;
-        }
-    }
-    if (pick >= VK_FB_STAGE_CACHE_CAP) return 0;
-    uint32_t sl = p->fb_stage[pick].slot;
-    if (sl == 0u) {
-        uint32_t g = 0u;
-        sl = p_vk_kit_image_alloc(p, 1, 0u, retire_serial, &g);
-        if (sl == 0u) return 0;
-        p->fb_stage[pick].slot = sl;
-    }
-    uint32_t ng = p_vk_kit_image_next_gen(p, sl);
-    uint32_t uf = (1u | 2u) | ((tex_type & 0xFu) << 8) | ((ly & 0xFFFFu) << 16);
-    bs_core_texture_desc_t td = { sl, ng, w, h, mtl_fmt, ml, sc, uf };
-    bs_tex_id tid = p->d.res_svc->vt->create_tex(p->d.res_svc->res, &td);
-    if (!BS_TEX_ID_IS_VALID(tid)) return 0;
-    p_vk_kit_image_set_id(p, sl, ng, tid, retire_serial);
-    p->fb_stage[pick].gen      = ng;
-    p->fb_stage[pick].w        = w;
-    p->fb_stage[pick].h        = h;
-    p->fb_stage[pick].mips     = ml;
-    p->fb_stage[pick].layers   = ly;
-    p->fb_stage[pick].fmt      = mtl_fmt;
-    p->fb_stage[pick].samples  = sc;
-    p->fb_stage[pick].tex_type = tex_type;
-    p->fb_stage[pick].last_use = ++p->fb_stage_seq;
-    if (out_slot) *out_slot = sl;
-    if (out_gen)  *out_gen  = ng;
-    return 1;
 }
 
 void p_vk_kit_image_get_stats(const p_vk_kit_image_t *p, p_vk_kit_image_stats_t *out) {
