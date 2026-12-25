@@ -93,6 +93,7 @@ void          p_vk_kit_buffer_set_uma_pool(p_vk_kit_buffer_t *mm, const uint8_t 
 const void   *p_vk_kit_buffer_uma_ptr(const p_vk_kit_buffer_t *mm, uint32_t offset, uint32_t length);
 
 /* DeviceMemory Slabs (1..65535) */
+uint32_t      p_vk_kit_buffer_alloc_mem_id(p_vk_kit_buffer_t *mm, uint32_t mode, uint32_t wanted_id, uint32_t *out_gen);
 int           p_vk_kit_buffer_slab_create_shared(p_vk_kit_buffer_t *mm, uint32_t slab_id, uint32_t slab_gen,
                                             uint64_t byte_size, const char *import_path_or_null,
                                             void *external_host_ptr_or_null, uint64_t retire_frame);
@@ -105,6 +106,7 @@ int           p_vk_kit_buffer_slab_get_info(const p_vk_kit_buffer_t *mm, uint32_
 int           p_vk_kit_buffer_slab_bind_image(p_vk_kit_buffer_t *mm, uint32_t slab_id, uint32_t img_id);
 
 /* Virtual Buffers (1..65535) & Sparse Buffers */
+uint32_t      p_vk_kit_buffer_alloc_buf_id(p_vk_kit_buffer_t *mm, uint32_t mode, uint32_t wanted_id, uint32_t *out_gen);
 int           p_vk_kit_buffer_vbuf_create(p_vk_kit_buffer_t *mm, uint32_t vbuf_id, uint32_t vbuf_gen,
                                      uint32_t byte_size, uint32_t usage, uint64_t retire_frame);
 int           p_vk_kit_buffer_vbuf_bind(p_vk_kit_buffer_t *mm, uint32_t vbuf_id, uint32_t slab_id,

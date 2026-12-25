@@ -13,6 +13,7 @@
 #include "bs_bellows_mem_ops.h"
 #include "bs_forge_resource_contract.h"
 #include "bs_forge_temper_contract.h"
+#include "p_vk_id_pool.h"
 
 #include <stddef.h>
 
@@ -82,6 +83,8 @@ struct p_vk_kit_buffer {
     bs_lock_t                             tbl_lock;
     struct vk_mem_slab_ent               *slabs;
     struct vk_mem_vbuf_ent               *vbufs;
+    vk_id_pool_t                         *buf_pool;
+    vk_id_pool_t                         *mem_pool;
     uint32_t                              vbuf_hi_water;
     struct vk_mem_int_ent                 int_bufs[VK_MEM_INT_CAP];
     vk_mem_bda_cb_t                       bda_cb;
@@ -286,6 +289,17 @@ p_vk_kit_buffer_t *p_vk_kit_buffer_create(const bs_forge_resource_service_v1_t *
     mm->temper_svc = temper_svc;
     mm->nibbler    = nibbler;
     mm->tbl_lock = (bs_lock_t)BS_LOCK_INIT;
+    vk_id_pool_cfg_t bcfg = { 1u, VK_MEM_MAX_VBUFS, VK_MEM_MAX_VBUFS,
+                              VK_WIRE_RESERVED_BUF_LO, VK_WIRE_RESERVED_BUF_HI };
+    vk_id_pool_cfg_t mcfg = { 1u, VK_MEM_MAX_SLABS, VK_MEM_MAX_SLABS, 0u, 0u };
+    mm->buf_pool = vk_id_pool_create_gen(&bcfg);
+    mm->mem_pool = vk_id_pool_create_gen(&mcfg);
+    if (!mm->buf_pool || !mm->mem_pool) {
+        vk_id_pool_destroy(mm->buf_pool);
+        vk_id_pool_destroy(mm->mem_pool);
+        bs_mem_host_free(NULL, mm);
+        return NULL;
+    }
     return mm;
 }
 
@@ -319,12 +333,45 @@ void p_vk_kit_buffer_destroy(p_vk_kit_buffer_t *mm) {
     }
     struct vk_mem_slab_ent *slabs = mm->slabs;
     struct vk_mem_vbuf_ent *vbufs = mm->vbufs;
-    mm->slabs = NULL;
-    mm->vbufs = NULL;
+    vk_id_pool_t *bpool = mm->buf_pool;
+    vk_id_pool_t *mpool = mm->mem_pool;
+    mm->slabs    = NULL;
+    mm->vbufs    = NULL;
+    mm->buf_pool = NULL;
+    mm->mem_pool = NULL;
     bs_lock_unlock(&mm->tbl_lock);
+    vk_id_pool_destroy(bpool);
+    vk_id_pool_destroy(mpool);
     if (slabs) bs_mem_host_free(NULL, slabs);
     if (vbufs) bs_mem_host_free(NULL, vbufs);
     bs_mem_host_free(NULL, mm);
+}
+
+static uint32_t mm_alloc_pool_id_locked(vk_id_pool_t *pool, uint32_t mode,
+                                        uint32_t wanted_id, uint32_t *out_gen) {
+    if (!pool) return 0u;
+    if (mode == VK_ALLOC_ID_MODE_NORMAL) return vk_id_pool_alloc_gen(pool, NULL, NULL, out_gen);
+    if (mode == VK_ALLOC_ID_MODE_TOP)    return vk_id_pool_alloc_top_gen(pool, out_gen);
+    if (mode == VK_ALLOC_ID_MODE_CLAIM)  return vk_id_pool_claim_exclusive_gen(pool, wanted_id, out_gen) ? wanted_id : 0u;
+    return 0u;
+}
+
+uint32_t p_vk_kit_buffer_alloc_buf_id(p_vk_kit_buffer_t *mm, uint32_t mode, uint32_t wanted_id, uint32_t *out_gen) {
+    if (out_gen) *out_gen = 0u;
+    if (!mm) return 0u;
+    bs_lock_lock(&mm->tbl_lock);
+    uint32_t id = mm_alloc_pool_id_locked(mm->buf_pool, mode, wanted_id, out_gen);
+    bs_lock_unlock(&mm->tbl_lock);
+    return id;
+}
+
+uint32_t p_vk_kit_buffer_alloc_mem_id(p_vk_kit_buffer_t *mm, uint32_t mode, uint32_t wanted_id, uint32_t *out_gen) {
+    if (out_gen) *out_gen = 0u;
+    if (!mm) return 0u;
+    bs_lock_lock(&mm->tbl_lock);
+    uint32_t id = mm_alloc_pool_id_locked(mm->mem_pool, mode, wanted_id, out_gen);
+    bs_lock_unlock(&mm->tbl_lock);
+    return id;
 }
 
 void p_vk_kit_buffer_set_bda_callback(p_vk_kit_buffer_t *mm, vk_mem_bda_cb_t cb, void *user_ctx) {
@@ -411,6 +458,7 @@ int p_vk_kit_buffer_slab_create_shared(p_vk_kit_buffer_t *mm, uint32_t slab_id, 
         mm_destroy_buf(mm, bid, 0ull);
         return 0;
     }
+    if (mm->mem_pool) (void)vk_id_pool_claim(mm->mem_pool, slab_id);
     struct vk_mem_slab_ent *sl = &mm->slabs[slab_id];
     uint32_t old_bound_total = sl->valid ? sl->bound_total : 0u;
     if (sl->valid && BS_BUF_ID_IS_VALID(sl->buf_id)) {
@@ -465,6 +513,7 @@ int p_vk_kit_buffer_slab_create_device(p_vk_kit_buffer_t *mm, uint32_t slab_id, 
     if (sl->valid && BS_BUF_ID_IS_VALID(sl->buf_id)) {
         mm_destroy_buf(mm, sl->buf_id, sl->ever_bound ? retire_frame : 0ull);
     }
+    if (mm->mem_pool) (void)vk_id_pool_claim(mm->mem_pool, slab_id);
     (void)bs_mem_copy(NULL, sl, sizeof(*sl), &next, sizeof(next));
     bs_lock_unlock(&mm->tbl_lock);
     return 1;
@@ -503,6 +552,7 @@ void p_vk_kit_buffer_slab_destroy(p_vk_kit_buffer_t *mm, uint32_t slab_id, uint3
             (void)bs_mem_zero(NULL, sl, sizeof(*sl));
         }
     }
+    if (mm->mem_pool) vk_id_pool_free_gen(mm->mem_pool, slab_id, slab_gen);
     bs_lock_unlock(&mm->tbl_lock);
 
     for (uint32_t i = 0u; i < unbind.count; i++) mm_fire_bda(bda_cb, bda_ctx, &unbind.items[i]);
@@ -579,6 +629,7 @@ int p_vk_kit_buffer_vbuf_create(p_vk_kit_buffer_t *mm, uint32_t vbuf_id, uint32_
 
     bs_lock_lock(&mm->tbl_lock);
     if (!mm_ensure_tables_locked(mm)) { bs_lock_unlock(&mm->tbl_lock); return 0; }
+    if (mm->buf_pool) (void)vk_id_pool_claim(mm->buf_pool, vbuf_id);
     if (vbuf_id > mm->vbuf_hi_water) mm->vbuf_hi_water = vbuf_id;
     struct vk_mem_vbuf_ent *vb = &mm->vbufs[vbuf_id];
     mm_vbuf_dec_slab_bound_locked(mm, vb);
@@ -688,6 +739,7 @@ void p_vk_kit_buffer_vbuf_destroy(p_vk_kit_buffer_t *mm, uint32_t vbuf_id, uint3
             }
         }
     }
+    if (mm->buf_pool) vk_id_pool_free_gen(mm->buf_pool, vbuf_id, vbuf_gen);
     bs_lock_unlock(&mm->tbl_lock);
     mm_fire_bda(bda_cb, bda_ctx, &bda);
 }
@@ -818,6 +870,7 @@ int p_vk_kit_buffer_sparse_create_buf(p_vk_kit_buffer_t *mm, uint32_t slot, uint
         mm_destroy_buf(mm, bid, 0ull);
         return 0;
     }
+    if (mm->buf_pool) (void)vk_id_pool_claim(mm->buf_pool, slot);
     if (slot > mm->vbuf_hi_water) mm->vbuf_hi_water = slot;
     struct vk_mem_vbuf_ent *vb = &mm->vbufs[slot];
     mm_vbuf_dec_slab_bound_locked(mm, vb);
