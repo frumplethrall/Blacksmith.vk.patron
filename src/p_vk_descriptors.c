@@ -101,6 +101,7 @@ struct p_vk_descriptors {
     uint8_t                ovf_kind[VK_OVF_SLOT_COUNT]; /* vk_ovf_kind_t */
     uint64_t               ovf_dirty_mask[2];
     uint32_t               ovf_any_bound;
+    uint32_t               ovf_hi_water;
     uint32_t               dyn_offsets[VK_DESC_BP_COUNT][32];
     uint32_t               dyn_offsets_len[VK_DESC_BP_COUNT];
     uint8_t                cur_ds_ab_valid[VK_DESC_BP_COUNT][8];
@@ -397,6 +398,7 @@ static void desc_set_ovf_entry_typed(p_vk_descriptors_t *m, uint32_t bidx, vk_ov
     m->ovf_kind[oi]   = (uint8_t)((handle_raw == 0ull) ? VK_OVF_KIND_BUFFER : kind);
     m->ovf_dirty_mask[oi >> 6] |= (1ull << (oi & 63u));
     m->ovf_any_bound = 1u;
+    if (oi + 1u > m->ovf_hi_water) m->ovf_hi_water = oi + 1u;
 }
 
 void p_vk_descriptors_set_ovf_entry(p_vk_descriptors_t *m, uint32_t bidx, bs_buf_id buf_id, uint32_t off) { desc_set_ovf_entry_typed(m, bidx, VK_OVF_KIND_BUFFER, buf_id.raw, off); }
@@ -961,15 +963,16 @@ void p_vk_descriptors_flush_ovf(p_vk_descriptors_t *m) {
     p_vk_descriptors_ensure_desc_heap_booted(m);
     if (m->ovf_dirty_mask[0] == 0ull && m->ovf_dirty_mask[1] == 0ull &&
         cur_enc && m->ring_ovf_bound_enc[r] == cur_enc) return;
-    const uint32_t kOvfSliceBytes = 128u * 8u;
-    uint32_t dst_off = desc_ring_alloc(m, kOvfSliceBytes);
+    uint32_t ovf_n = m->ovf_hi_water ? ((m->ovf_hi_water + 1u) & ~1u) : 2u;
+    if (ovf_n > VK_OVF_SLOT_COUNT) ovf_n = VK_OVF_SLOT_COUNT;
+    uint32_t dst_off = desc_ring_alloc(m, ovf_n * 8u);
     r = m->frame_ring_idx;
     bs_buf_id hbuf = desc_heap_buf(m);
 
     bs_tongs_entry_t ents[BS_TONGS_MAX_BATCH];
     uint32_t k = 0u;
-    while (k < 128u) {
-        uint32_t n = (128u - k > BS_TONGS_MAX_BATCH) ? BS_TONGS_MAX_BATCH : (128u - k);
+    while (k < ovf_n) {
+        uint32_t n = (ovf_n - k > BS_TONGS_MAX_BATCH) ? BS_TONGS_MAX_BATCH : (ovf_n - k);
         for (uint32_t i = 0u; i < n; i++) {
             uint32_t idx  = k + i;
             uint32_t kind = (m->ovf_kind[idx] == VK_OVF_KIND_TLAS)
@@ -1218,8 +1221,16 @@ static void ds_write_argbuf_decls(p_vk_descriptors_t *m, uint32_t ds_id, vk_host
             }
             continue;
         }
+        uint32_t cur_bi = bind_lower_bound(ds, dl->binding);
         for (uint32_t ae = 0u; ae < cnt; ae++) {
-            const vk_desc_bind_info_t *b = bind_find(ds, dl->binding, ae);
+            while (cur_bi < ds->bind_cnt && ds->binds[cur_bi].binding == dl->binding &&
+                   ds->binds[cur_bi].array_elem < ae) {
+                cur_bi++;
+            }
+            const vk_desc_bind_info_t *b = (cur_bi < ds->bind_cnt &&
+                                            ds->binds[cur_bi].binding == dl->binding &&
+                                            ds->binds[cur_bi].array_elem == ae)
+                                           ? &ds->binds[cur_bi++] : NULL;
             uint32_t boff = ((uint32_t)dl->arg_id + ae) * 8u;
             uint32_t eff_dt = (dl->desc_type == VK_DT_MUTABLE_EXT && b) ? b->desc_type : dl->desc_type;
             switch (eff_dt) {
@@ -1281,15 +1292,18 @@ static void ds_bind_argbuf(p_vk_descriptors_t *m, uint32_t ds_id, vk_host_ds_t *
         m->ring_argbuf_primed_enc[ring] = cur_enc;
     }
 
-    m->stat_ds_dyn_scans++;
-    int has_dyn_res  = ds_has_dynamic_tex(m, ds);
+    int has_dyn_res = 0;
+    if (ds->has_tex) {
+        m->stat_ds_dyn_scans++;
+        has_dyn_res = ds_has_dynamic_tex(m, ds);
+    }
     int has_arr_dyn  = ((dsl->flags & 4u) != 0u && dyn_count > 0u);
     int tex_epoch_ok = (!ds->has_tex || ds->baked_tex_epoch == p_vk_images_rebind_epoch(m->deps.tex));
     if (!force_transient && !has_dyn_res && !has_arr_dyn && tex_epoch_ok &&
         ds->baked_version == ds->version && ds->baked_version != 0u &&
         (ds->baked_in_static || ds->baked_ring_epoch == m->tongs_vt.stream_ring_epoch(m->stream, ring))) {
         m->stat_ds_hits++;
-        if (emit_enc) desc_bind_tongs_buf(m, desc_enc(m), VK_MTL_ARGBUF_SET_BASE + set_idx, hbuf, ds->baked_heap_off);
+        if (emit_enc) desc_bind_tongs_buf(m, cur_enc, VK_MTL_ARGBUF_SET_BASE + set_idx, hbuf, ds->baked_heap_off);
         if (!in_pre_scan && bp < VK_DESC_BP_COUNT) { m->cur_ds_ab_valid[bp][set_idx] = 1u; m->cur_ds_ab_off[bp][set_idx] = ds->baked_heap_off; }
         return;
     }
@@ -1311,7 +1325,7 @@ static void ds_bind_argbuf(p_vk_descriptors_t *m, uint32_t ds_id, vk_host_ds_t *
     uint32_t coff = 0u;
     if (!force_transient && m->tongs_vt.stream_pass_cache_lookup(m->stream, &pkey, &coff)) {
         m->stat_ds_hits++;
-        if (emit_enc) desc_bind_tongs_buf(m, desc_enc(m), VK_MTL_ARGBUF_SET_BASE + set_idx, hbuf, coff);
+        if (emit_enc) desc_bind_tongs_buf(m, cur_enc, VK_MTL_ARGBUF_SET_BASE + set_idx, hbuf, coff);
         if (!in_pre_scan && bp < VK_DESC_BP_COUNT) { m->cur_ds_ab_valid[bp][set_idx] = 1u; m->cur_ds_ab_off[bp][set_idx] = coff; }
         return;
     }
@@ -1605,6 +1619,7 @@ int p_vk_descriptors_activate_bp(p_vk_descriptors_t *m, uint32_t bp) {
         if (prev_bp < VK_DESC_BP_RT) {
             m->ovf_dirty_mask[0] = m->ovf_dirty_mask[1] = 0ull;
             m->ovf_any_bound     = 0u;
+            m->ovf_hi_water      = 0u;
             p_vk_descriptors_invalidate_ovf_bound(m);
         }
         if (bp == VK_DESC_BP_COMP) m->comp_vol_bound_cnt = 0u;
