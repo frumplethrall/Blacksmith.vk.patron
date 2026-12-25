@@ -39,12 +39,16 @@ typedef struct p_vk_images_deps {
     const bs_forge_resource_service_v1_t *res_svc;
     const bs_forge_temper_service_v1_t   *temper_svc;
     const bs_forge_frame_contract_v1_t   *frame;
+    const bs_forge_frame_tex_policy_v1_t    *tex_policy;
+    const bs_forge_frame_heap_alias_v1_t    *heap_alias;
+    const bs_forge_frame_upload_policy_v1_t *upload_policy;
     p_vk_kit_buffer_t                         *mm;
     bs_anvil_t             *rg;
     bs_anvil_stream_t      *anvil_stream;
     bs_cast_vol_t          *vol;
     const bs_cast_vol_service_v1_t *vol_vt;
     int                     tbdr_opt;
+    int                     allow_lossy;
     vk_tex_get_enc_fn       get_enc_fn;
     vk_tex_quiesce_fn       quiesce_fn;
     vk_tex_safe_retire_fn   safe_retire_fn;
@@ -227,6 +231,13 @@ int       p_vk_images_ensure_fb_stage(p_vk_images_t *tm, const uint32_t *excl_sl
                                       uint32_t mips, uint32_t layers, uint32_t mtl_fmt,
                                       uint32_t samples, uint32_t tex_type, uint64_t host_frame_n,
                                       uint32_t *out_slot, uint32_t *out_gen);
+int       p_vk_images_ensure_postfx_out(p_vk_images_t *tm, uint32_t w, uint32_t h,
+                                        uint32_t mtl_fmt, uint64_t host_frame_n,
+                                        uint32_t *out_gen);
+void      p_vk_images_release_transient_slot(p_vk_images_t *tm, uint32_t phys_slot,
+                                             uint64_t host_frame_n);
+void      p_vk_images_unbind_transient_slot(p_vk_images_t *tm, uint32_t phys_slot);
+void      p_vk_images_on_end_frame(p_vk_images_t *tm);
 typedef struct p_vk_images_stats {
     uint32_t t2_used;
     uint32_t t2_live;
@@ -237,8 +248,10 @@ typedef struct p_vk_images_stats {
 void     p_vk_images_ensure_phys(p_vk_images_t *tm, uint32_t vtex_id, uint64_t host_frame_n);
 void     p_vk_images_promote_usage(p_vk_images_t *tm, uint32_t vtex_id, uint32_t add_bits);
 void     p_vk_images_ensure_usage(p_vk_images_t *tm, uint32_t vtex_id, uint32_t need_bits);
+int      p_vk_images_note_upload(p_vk_images_t *tm, uint32_t vtex_id, int full_overwrite);
 int      p_vk_images_demote_memoryless(p_vk_images_t *tm, uint32_t vtex_id);
-void     p_vk_images_note_memless_pass(p_vk_images_t *tm, uint32_t vtex_id);
+void     p_vk_images_note_pass_use(p_vk_images_t *tm, uint32_t vtex_id, int transient_only);
+int      p_vk_images_try_promote_memless(p_vk_images_t *tm, uint32_t vtex_id);
 int      p_vk_images_is_recurring_rt(const p_vk_images_t *tm, uint32_t vtex_id, uint32_t flip_seq);
 void     p_vk_images_note_rt_pass(p_vk_images_t *tm, uint32_t vtex_id, uint32_t flip_seq, int is_rebuilt);
 int       p_vk_images_same_image(const p_vk_images_t *tm, uint32_t a, uint32_t b);
@@ -261,6 +274,7 @@ void p_vk_images_bindless_ref(p_vk_images_t *tm, uint32_t canon_vid, int delta, 
 void p_vk_images_on_rg_remap(p_vk_images_t *tm, uint32_t log_slot, uint32_t new_phys_slot);
 
 /* Virtual VkSampler deduplication engine (Option A bs_smp_id via forge_resource) */
+uint32_t  p_vk_images_alloc_smp_id(p_vk_images_t *tm, uint32_t *out_gen);
 int       p_vk_images_smp_create(p_vk_images_t *tm, const vk_create_sampler_pkt_t *p, uint64_t host_frame_n);
 void      p_vk_images_smp_destroy(p_vk_images_t *tm, uint32_t vsmp, uint32_t vgen,
                                  uint64_t retire_after_frame, uint64_t host_frame_n);

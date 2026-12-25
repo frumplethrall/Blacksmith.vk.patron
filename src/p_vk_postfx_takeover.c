@@ -101,9 +101,6 @@ struct vk_postfx_takeover {
     void                               (*quiesce)(void *cb_ctx, uint32_t flags);
     void                                *cb_ctx;
 
-    uint32_t                             out_w;
-    uint32_t                out_h;
-    uint32_t                out_fmt;
     uint32_t                out_gen;
     int                     auto_pyramid;
     int                     strict_sync;
@@ -702,7 +699,7 @@ void vk_postfx_takeover_destroy(vk_postfx_takeover_t *pt) {
     if (!pt) return;
     bs_mem_t *host_mem = pt->host_mem;
     if (pt->out_gen != 0u && pt->tex) {
-        p_vk_images_destroy_ext_tex_id(pt->tex, VK_INT_POSTFX_OUT_TEX, pt->out_gen, 0ull);
+        p_vk_images_unbind_transient_slot(pt->tex, VK_INT_POSTFX_OUT_TEX);
         pt->out_gen = 0u;
     }
     if (pt->learned_cnt > 0ull || pt->cache_hits > 0ull || pt->passes_elided > 0ull) {
@@ -872,29 +869,11 @@ void vk_postfx_takeover_pre_present(vk_postfx_takeover_t *pt,
     if (dst_fmt == 81u) dst_fmt = 80u;
     else if (dst_fmt == 71u) dst_fmt = 70u;
 
-    if (pt->out_w != width || pt->out_h != height || pt->out_fmt != dst_fmt || pt->out_gen == 0u) {
-        bs_core_texture_desc_t ptd;
-        bs_mem_zero(pt->host_mem, &ptd, sizeof(ptd));
-        ptd.slot         = VK_INT_POSTFX_OUT_TEX;
-        ptd.gen          = pt->out_gen + 1u;
-        ptd.width        = width;
-        ptd.height       = height;
-        ptd.pixel_format = dst_fmt;
-        ptd.mip_levels   = 1u;
-        ptd.sample_count = 1u;
-        ptd.usage_flags  = 1u | 2u | 4u;
-        if (pt->res_svc && pt->res_svc->vt && pt->res_svc->vt->create_tex) {
-            bs_tex_id out_tid = pt->res_svc->vt->create_tex(pt->res_svc->res, &ptd);
-            if (BS_TEX_ID_IS_VALID(out_tid)) {
-                p_vk_images_set_ext_tex_id(pt->tex, VK_INT_POSTFX_OUT_TEX, ptd.gen, out_tid, frame_n + 2ull);
-                pt->out_w   = width;
-                pt->out_h   = height;
-                pt->out_fmt = dst_fmt;
-                pt->out_gen = ptd.gen;
-            }
-        }
+    uint32_t out_gen = 0u;
+    if (!p_vk_images_ensure_postfx_out(pt->tex, width, height, dst_fmt, frame_n, &out_gen) || out_gen == 0u) {
+        return;
     }
-    if (pt->out_gen == 0u) return;
+    pt->out_gen = out_gen;
     struct bs_core_cmd_enc *enc = pt->get_enc ? pt->get_enc(pt->cb_ctx) : NULL;
     struct bs_core_cmd_enc *ce = enc;
     if (!ce) return;

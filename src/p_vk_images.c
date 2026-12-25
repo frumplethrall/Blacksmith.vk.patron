@@ -25,13 +25,22 @@
 
 #define VK_MAX_HOST_TEX        65536u
 #define VK_HOST_TEX_PHYS_CAP   65536u
+#define VK_TRANS_3D_CAP        8u
+#define VK_TRANS_FB_CAP        16u
+
+typedef struct vk_trans_slot {
+    uint32_t  phys_slot, phys_gen, anvil_handle;
+    bs_tex_id bound_tid;
+    uint32_t  w, h, mips, layers, fmt, samples, tex_type;
+    uint64_t  last_use;
+} vk_trans_slot_t;
 
 typedef struct vk_host_tex {
-    uint32_t phys_slot, phys_gen, width, height, pixel_format, mip_levels, usage_flags, deferred_uf;
+    uint32_t phys_slot, phys_gen, width, height, pixel_format, mip_levels, usage_flags, deferred_uf, policy_flags;
     uint32_t sample_count, parent_vtex, view_ref_cnt, real_view_ref_cnt, bindless_elem, bindless_ref_cnt;
     uint64_t lru_frame;
     uint64_t lru_tick;
-    uint8_t  valid, is_tier2_bc, is_memoryless, explicit_transient, memless_used_in_pass;
+    uint8_t  valid, is_tier2_bc, is_memoryless, explicit_transient;
     uint8_t  is_view, is_bufview, is_alias, is_rt;
     uint8_t  is_cube, is_3d, uploaded, is_swapchain;
     uint8_t  image_type, tiling, phys_deferred, was_evicted;
@@ -63,7 +72,13 @@ struct p_vk_images {
     uint32_t                    tex_rebind_epoch;
     uint32_t                   *linear_vtex, linear_cnt, linear_cap;
     uint32_t                   *ycbcr_views, ycbcr_cnt, ycbcr_cap;
+    uint32_t                   *hot_shared_vtex, hot_shared_cnt, hot_shared_cap;
     p_vk_kit_sampler_t         *smp;
+    vk_trans_slot_t             trans_resolve;
+    vk_trans_slot_t             trans_postfx;
+    vk_trans_slot_t             trans_3d[VK_TRANS_3D_CAP];
+    vk_trans_slot_t             trans_fb[VK_TRANS_FB_CAP];
+    uint64_t                    trans_seq;
 };
 
 static void tm_id_list_add(bs_mem_t *mem, uint32_t **arr, uint32_t *cnt, uint32_t *cap, uint32_t vid) {
@@ -217,6 +232,9 @@ p_vk_images_t *p_vk_images_create(const p_vk_images_deps_t *deps) {
     if (!tm) return NULL;
     tm->mem = mem;
     if (deps) tm->deps = *deps;
+    if (!tm->deps.tex_policy)    tm->deps.tex_policy    = bs_forge_frame_get_tex_policy_v1();
+    if (!tm->deps.heap_alias)    tm->deps.heap_alias    = bs_forge_frame_get_heap_alias_v1();
+    if (!tm->deps.upload_policy) tm->deps.upload_policy = bs_forge_frame_get_upload_policy_v1();
     if (tm->deps.res_svc && tm->deps.res_svc->vt && tm->deps.res_svc->vt->get_caps) {
         bs_core_caps_t cc = {0};
         tm->deps.res_svc->vt->get_caps(tm->deps.res_svc->res, &cc);
@@ -246,7 +264,8 @@ p_vk_images_t *p_vk_images_create(const p_vk_images_deps_t *deps) {
 void p_vk_images_destroy(p_vk_images_t *tm) {
     if (!tm) return;
     bs_mem_t *mem = tm->mem;
-    bs_mem_host_free(mem, tm->linear_vtex); bs_mem_host_free(mem, tm->ycbcr_views); bs_mem_host_free(mem, tm->host_tex);
+    bs_mem_host_free(mem, tm->linear_vtex); bs_mem_host_free(mem, tm->ycbcr_views);
+    bs_mem_host_free(mem, tm->hot_shared_vtex); bs_mem_host_free(mem, tm->host_tex);
     p_vk_kit_image_destroy(tm->phys); vk_id_pool_destroy(tm->tex_pool); p_vk_kit_sampler_destroy(tm->smp);
     bs_mem_host_free(mem, tm);
 }
@@ -254,18 +273,184 @@ bs_tex_id p_vk_images_resolve_id(const p_vk_images_t *tm, uint32_t ps, uint32_t 
 bs_tex_id p_vk_images_resolve_id_cb(const void *ctx, uint32_t ps, uint32_t pg) { return p_vk_images_resolve_id((const p_vk_images_t *)ctx, ps, pg); }
 void p_vk_images_set_ext_tex_id(p_vk_images_t *tm, uint32_t ps, uint32_t pg, bs_tex_id tid, uint64_t rf) { if (tm && tm->phys) p_vk_kit_image_set_id(tm->phys, ps, pg, tid, rf); }
 void p_vk_images_destroy_ext_tex_id(p_vk_images_t *tm, uint32_t ps, uint32_t pg, uint64_t rf) { if (tm && tm->phys) p_vk_kit_image_destroy_id(tm->phys, ps, pg, rf); }
-int  p_vk_images_ensure_resolve_tmp(p_vk_images_t *tm, uint32_t w, uint32_t h, uint32_t mtl_fmt, uint64_t host_frame_n, uint32_t *out_slot, uint32_t *out_gen) {
-    if (!tm || !tm->phys || !p_vk_kit_image_ensure_resolve_tmp(tm->phys, VK_INT_RESOLVE_TMP_TEX, w, h, mtl_fmt, host_frame_n + 2ull, out_gen)) return 0;
-    if (out_slot) *out_slot = VK_INT_RESOLVE_TMP_TEX;
+static vk_trans_slot_t *tm_trans_find_slot(p_vk_images_t *tm, uint32_t phys_slot) {
+    if (!tm || phys_slot == 0u) return NULL;
+    if (tm->trans_resolve.phys_slot == phys_slot) return &tm->trans_resolve;
+    if (tm->trans_postfx.phys_slot == phys_slot)  return &tm->trans_postfx;
+    for (uint32_t i = 0u; i < VK_TRANS_3D_CAP; i++) {
+        if (tm->trans_3d[i].phys_slot == phys_slot) return &tm->trans_3d[i];
+    }
+    for (uint32_t i = 0u; i < VK_TRANS_FB_CAP; i++) {
+        if (tm->trans_fb[i].phys_slot == phys_slot) return &tm->trans_fb[i];
+    }
+    return NULL;
+}
+
+static void tm_trans_release_entry(p_vk_images_t *tm, vk_trans_slot_t *ts, uint64_t retire_f) {
+    if (!tm || !ts || ts->anvil_handle == 0u) return;
+    uint32_t th = ts->anvil_handle;
+    ts->anvil_handle = 0u;
+    if (tm->deps.rg && tm->deps.heap_alias && tm->deps.heap_alias->transient_release_tex) {
+        tm->deps.heap_alias->transient_release_tex(tm->deps.rg, th, retire_f);
+    }
+}
+
+static int tm_trans_slot_in_list(uint32_t slot, const uint32_t *excl, uint32_t excl_cnt) {
+    if (slot == 0u || !excl) return 0;
+    for (uint32_t i = 0u; i < excl_cnt; i++) {
+        if (excl[i] == slot) return 1;
+    }
+    return 0;
+}
+
+static int tm_trans_acquire_into(p_vk_images_t *tm, vk_trans_slot_t *ts, uint32_t fixed_slot,
+                                 const bs_core_texture_desc_t *desc, uint32_t scope_flags,
+                                 uint64_t host_frame_n, uint32_t *out_slot, uint32_t *out_gen) {
+    if (!tm || !ts || !desc || !tm->phys || !tm->deps.rg || !tm->deps.heap_alias ||
+        !tm->deps.heap_alias->transient_acquire_tex ||
+        desc->width == 0u || desc->height == 0u || desc->pixel_format == 0u) {
+        return 0;
+    }
+    if (host_frame_n > tm->last_frame_n) tm->last_frame_n = host_frame_n;
+    uint64_t retire_f = tm_safe_retire_fn(tm, host_frame_n + 2ull);
+    if (ts->anvil_handle != 0u) tm_trans_release_entry(tm, ts, retire_f);
+    if (fixed_slot != 0u) {
+        ts->phys_slot = fixed_slot;
+    } else if (ts->phys_slot == 0u) {
+        uint32_t g = 0u;
+        uint32_t sl = p_vk_kit_image_alloc(tm->phys, 1, 0u, retire_f, &g);
+        if (sl == 0u) return 0;
+        ts->phys_slot = sl;
+    }
+    bs_core_texture_desc_t clean = *desc;
+    clean.slot = ts->phys_slot;
+    clean.gen  = ts->phys_gen ? ts->phys_gen : 1u;
+    p_vk_images_sanitize_desc(tm, &clean);
+    bs_tex_id tid = { 0ull };
+    uint32_t th = 0u;
+    if (tm->deps.heap_alias->transient_acquire_tex(tm->deps.rg, tm_enc(tm), &clean, scope_flags,
+                                                   retire_f, &tid, &th) != BS_ANVIL_OK ||
+        !BS_TEX_ID_IS_VALID(tid)) {
+        return 0;
+    }
+    if (ts->phys_gen == 0u || ts->bound_tid.raw != tid.raw) {
+        uint32_t ng = (fixed_slot != 0u)
+                          ? ((ts->phys_gen + 1u != 0u) ? (ts->phys_gen + 1u) : 1u)
+                          : p_vk_kit_image_next_gen(tm->phys, ts->phys_slot);
+        p_vk_kit_image_bind_borrowed_id(tm->phys, ts->phys_slot, ng, tid, retire_f);
+        ts->phys_gen  = ng;
+        ts->bound_tid = tid;
+    }
+    ts->anvil_handle = th;
+    ts->last_use     = ++tm->trans_seq;
+    if (out_slot) *out_slot = ts->phys_slot;
+    if (out_gen)  *out_gen  = ts->phys_gen;
     return 1;
 }
-int  p_vk_images_ensure_3d_stage(p_vk_images_t *tm, uint32_t idx, uint32_t w, uint32_t h, uint32_t layers,
-                                 uint32_t mtl_fmt, uint32_t samples, uint64_t host_frame_n,
-                                 uint32_t *out_slot, uint32_t *out_gen) {
-    return (tm && tm->phys) ? p_vk_kit_image_ensure_3d_stage(tm->phys, idx, w, h, layers, mtl_fmt, samples, host_frame_n + 2ull, out_slot, out_gen) : 0;
+
+int p_vk_images_ensure_resolve_tmp(p_vk_images_t *tm, uint32_t w, uint32_t h, uint32_t mtl_fmt,
+                                   uint64_t host_frame_n, uint32_t *out_slot, uint32_t *out_gen) {
+    if (!tm || w == 0u || h == 0u || mtl_fmt == 0u) return 0;
+    bs_core_texture_desc_t td = { VK_INT_RESOLVE_TMP_TEX, 1u, w, h, mtl_fmt, 1u, 1u, 1u | 2u };
+    return tm_trans_acquire_into(tm, &tm->trans_resolve, VK_INT_RESOLVE_TMP_TEX, &td,
+                                 BS_ANVIL_TRANS_SCOPE_PASS, host_frame_n, out_slot, out_gen);
 }
-int  p_vk_images_ensure_fb_stage(p_vk_images_t *tm, const uint32_t *excl_slots, uint32_t excl_cnt, uint32_t w, uint32_t h, uint32_t mips, uint32_t layers, uint32_t mtl_fmt, uint32_t samples, uint32_t tex_type, uint64_t host_frame_n, uint32_t *out_slot, uint32_t *out_gen) {
-    return (tm && tm->phys) ? p_vk_kit_image_ensure_fb_stage(tm->phys, excl_slots, excl_cnt, w, h, mips, layers, mtl_fmt, samples, tex_type, host_frame_n + 2ull, out_slot, out_gen) : 0;
+
+int p_vk_images_ensure_3d_stage(p_vk_images_t *tm, uint32_t idx, uint32_t w, uint32_t h, uint32_t layers,
+                                uint32_t mtl_fmt, uint32_t samples, uint64_t host_frame_n,
+                                uint32_t *out_slot, uint32_t *out_gen) {
+    if (!tm || idx >= VK_TRANS_3D_CAP || w == 0u || h == 0u || layers < 2u || layers > 2048u || mtl_fmt == 0u) {
+        return 0;
+    }
+    uint32_t sc = samples ? samples : 1u;
+    uint32_t uf = (1u | 2u) | (1u << 8) | ((layers & 0xFFFFu) << 16);
+    bs_core_texture_desc_t td = { 0u, 1u, w, h, mtl_fmt, 1u, sc, uf };
+    return tm_trans_acquire_into(tm, &tm->trans_3d[idx], 0u, &td,
+                                 BS_ANVIL_TRANS_SCOPE_PASS, host_frame_n, out_slot, out_gen);
+}
+
+int p_vk_images_ensure_fb_stage(p_vk_images_t *tm, const uint32_t *excl_slots, uint32_t excl_cnt,
+                                uint32_t w, uint32_t h, uint32_t mips, uint32_t layers, uint32_t mtl_fmt,
+                                uint32_t samples, uint32_t tex_type, uint64_t host_frame_n,
+                                uint32_t *out_slot, uint32_t *out_gen) {
+    if (!tm || w == 0u || h == 0u || mtl_fmt == 0u) return 0;
+    uint32_t sc = samples ? samples : 1u;
+    uint32_t ml = mips ? mips : 1u;
+    uint32_t ly = layers ? layers : 1u;
+    uint32_t pick = VK_TRANS_FB_CAP;
+    for (uint32_t i = 0u; i < VK_TRANS_FB_CAP; i++) {
+        const vk_trans_slot_t *ts = &tm->trans_fb[i];
+        if (ts->phys_slot == 0u || ts->anvil_handle != 0u) continue;
+        if (tm_trans_slot_in_list(ts->phys_slot, excl_slots, excl_cnt)) continue;
+        if (ts->w == w && ts->h == h && ts->mips == ml && ts->layers == ly &&
+            ts->fmt == mtl_fmt && ts->samples == sc && ts->tex_type == tex_type) {
+            pick = i;
+            break;
+        }
+    }
+    if (pick >= VK_TRANS_FB_CAP) {
+        uint64_t best_use = UINT64_MAX;
+        for (uint32_t i = 0u; i < VK_TRANS_FB_CAP; i++) {
+            const vk_trans_slot_t *ts = &tm->trans_fb[i];
+            if (ts->phys_slot == 0u) { pick = i; break; }
+            if (ts->anvil_handle != 0u || tm_trans_slot_in_list(ts->phys_slot, excl_slots, excl_cnt)) continue;
+            if (ts->last_use < best_use) { best_use = ts->last_use; pick = i; }
+        }
+    }
+    if (pick >= VK_TRANS_FB_CAP) return 0;
+    uint32_t uf = (1u | 2u) | ((tex_type & 0xFu) << 8) | ((ly & 0xFFFFu) << 16);
+    bs_core_texture_desc_t td = { 0u, 1u, w, h, mtl_fmt, ml, sc, uf };
+    if (!tm_trans_acquire_into(tm, &tm->trans_fb[pick], 0u, &td,
+                               BS_ANVIL_TRANS_SCOPE_PASS, host_frame_n, out_slot, out_gen)) {
+        return 0;
+    }
+    tm->trans_fb[pick].w        = w;
+    tm->trans_fb[pick].h        = h;
+    tm->trans_fb[pick].mips     = ml;
+    tm->trans_fb[pick].layers   = ly;
+    tm->trans_fb[pick].fmt      = mtl_fmt;
+    tm->trans_fb[pick].samples  = sc;
+    tm->trans_fb[pick].tex_type = tex_type;
+    return 1;
+}
+
+int p_vk_images_ensure_postfx_out(p_vk_images_t *tm, uint32_t w, uint32_t h, uint32_t mtl_fmt,
+                                  uint64_t host_frame_n, uint32_t *out_gen) {
+    if (!tm || w == 0u || h == 0u || mtl_fmt == 0u) return 0;
+    bs_core_texture_desc_t td = { VK_INT_POSTFX_OUT_TEX, 1u, w, h, mtl_fmt, 1u, 1u, 1u | 2u | 4u };
+    return tm_trans_acquire_into(tm, &tm->trans_postfx, VK_INT_POSTFX_OUT_TEX, &td,
+                                 BS_ANVIL_TRANS_SCOPE_FRAME, host_frame_n, NULL, out_gen);
+}
+
+void p_vk_images_release_transient_slot(p_vk_images_t *tm, uint32_t phys_slot, uint64_t host_frame_n) {
+    if (!tm || phys_slot == 0u) return;
+    if (host_frame_n > tm->last_frame_n) tm->last_frame_n = host_frame_n;
+    vk_trans_slot_t *ts = tm_trans_find_slot(tm, phys_slot);
+    if (ts) tm_trans_release_entry(tm, ts, tm_safe_retire_fn(tm, host_frame_n + 2ull));
+}
+
+void p_vk_images_unbind_transient_slot(p_vk_images_t *tm, uint32_t phys_slot) {
+    if (!tm || !tm->phys || phys_slot == 0u) return;
+    vk_trans_slot_t *ts = tm_trans_find_slot(tm, phys_slot);
+    if (ts) {
+        tm_trans_release_entry(tm, ts, tm_safe_retire_fn(tm, tm->last_frame_n + 2ull));
+        ts->bound_tid.raw = 0ull;
+        ts->phys_gen      = 0u;
+    }
+    p_vk_kit_image_unbind_borrowed_id(tm->phys, phys_slot, 0ull);
+}
+
+static void tm_check_cold_demotes(p_vk_images_t *tm);
+
+void p_vk_images_on_end_frame(p_vk_images_t *tm) {
+    if (!tm) return;
+    /* Anvil end_frame() automatically releases SCOPE_FRAME entries; clear our cached handle. */
+    tm->trans_postfx.anvil_handle = 0u;
+    uint64_t retire_f = tm_safe_retire_fn(tm, tm->last_frame_n + 2ull);
+    tm_trans_release_entry(tm, &tm->trans_resolve, retire_f);
+    for (uint32_t i = 0u; i < VK_TRANS_3D_CAP; i++) tm_trans_release_entry(tm, &tm->trans_3d[i], retire_f);
+    for (uint32_t i = 0u; i < VK_TRANS_FB_CAP; i++) tm_trans_release_entry(tm, &tm->trans_fb[i], retire_f);
+    tm_check_cold_demotes(tm);
 }
 void p_vk_images_set_bindless_retarget(p_vk_images_t *tm, vk_tex_bindless_retarget_fn fn, void *cb_ctx) { if (tm) { tm->retarget_fn = fn; tm->retarget_ctx = cb_ctx; } }
 void p_vk_images_set_swapchain_state(p_vk_images_t *tm, uint32_t width, uint32_t height, uint32_t mtl_fmt, uint32_t rt_gen, uint32_t depth_gen) {
@@ -303,10 +488,22 @@ static void tm_emit_create(p_vk_images_t *tm, const vk_host_tex_t *ht, uint32_t 
     p_vk_images_sanitize_desc(tm, &at);
     bs_tex_id tid = tm_res_create_tex(tm, &at, tm_safe_retire_fn(tm, tm->last_frame_n + 2ull));
     if (at.slot < BS_ANVIL_MAX_SLOTS && tm->deps.rg) {
-        uint8_t rg_flags = ((at.usage_flags & 32u) != 0u) ? BS_ANVIL_TEX_MEMORYLESS : 0u;
+        uint8_t rg_flags = ((at.usage_flags & BS_ANVIL_TEX_USE_MEMORYLESS) != 0u) ? BS_ANVIL_TEX_MEMORYLESS : 0u;
         if (ht->bindless_ref_cnt > 0u || ht->tiling == VK_WIRE_IMG_TILING_LINEAR) rg_flags |= BS_ANVIL_TEX_PINNED;
-        tm->deps.frame->register_tex(tm->deps.rg, at.slot, at.gen, tid,
-                              at.width, at.height, at.pixel_format, at.mip_levels, at.sample_count, rg_flags);
+        bs_anvil_tex_usage_plan_t pol = {
+            .active_usage   = at.usage_flags & BS_ANVIL_TEX_USE_MASK,
+            .deferred_usage = ht->deferred_uf & 0xFFu,
+            .policy_flags   = ht->policy_flags,
+        };
+        if (tm->deps.tex_policy && tm->deps.tex_policy->register_tex_ex) {
+            tm->deps.tex_policy->register_tex_ex(tm->deps.rg, at.slot, at.gen, tid,
+                                                 at.width, at.height, at.pixel_format,
+                                                 at.mip_levels, at.sample_count, rg_flags, &pol);
+        } else {
+            tm->deps.frame->register_tex(tm->deps.rg, at.slot, at.gen, tid,
+                                         at.width, at.height, at.pixel_format,
+                                         at.mip_levels, at.sample_count, rg_flags);
+        }
     }
     bs_nibbler_emit_recreate(tm->deps.nibbler, "subsys.vk", nib_recreate_code, __func__, at.slot, at.gen,
                              at.width, at.height);
@@ -408,13 +605,13 @@ static vk_host_tex_t *tm_resolve_parent_mut(p_vk_images_t *tm, uint32_t vtex_id,
     return ht;
 }
 
+static void tm_emit_demote_loss(const p_vk_images_t *tm, uint32_t canon_id, const vk_host_tex_t *ht) {
+    bs_nibbler_fault(tm->deps.nibbler, "subsys.vk", BS_NIB_LEVEL_WARN, "memless_demote_loss",
+                     __func__, canon_id, ht->phys_slot, BS_NIB_FMT_U16_PAIR, "dims",
+                     ((ht->width & 0xFFFFu) << 16) | (ht->height & 0xFFFFu));
+}
+
 static void tm_recreate_phys_inplace(p_vk_images_t *tm, uint32_t canon_id, vk_host_tex_t *ht, uint32_t nib_code) {
-    if (nib_code == BS_NIB_BUILTIN_RECREATE_TRANSIENT && ht->memless_used_in_pass) {
-        ht->memless_used_in_pass = 0u;
-        bs_nibbler_fault(tm->deps.nibbler, "subsys.vk", BS_NIB_LEVEL_WARN, "memless_demote_loss",
-                         __func__, canon_id, ht->phys_slot, BS_NIB_FMT_U16_PAIR, "dims",
-                         ((ht->width & 0xFFFFu) << 16) | (ht->height & 0xFFFFu));
-    }
     ht->phys_gen = p_vk_kit_image_next_gen(tm->phys, ht->phys_slot);
     tm_emit_create(tm, ht, nib_code);
     if (ht->bindless_ref_cnt > 0u) tm_retarget(tm, canon_id, ht->phys_slot, 0);
@@ -455,6 +652,51 @@ static void tm_promote_preserve_texels(p_vk_images_t *tm, uint32_t canon_id, vk_
     tm->tex_rebind_epoch++;
 }
 
+static int tm_slot_registered(const p_vk_images_t *tm, const vk_host_tex_t *ht) {
+    return (tm && ht && tm->deps.rg && tm->deps.tex_policy && !ht->phys_deferred &&
+            p_vk_images_phys_valid(ht->phys_slot) && ht->phys_slot < BS_ANVIL_MAX_SLOTS) ? 1 : 0;
+}
+
+static void tm_apply_usage_require(p_vk_images_t *tm, uint32_t canon_id, vk_host_tex_t *ht, uint32_t need_bits) {
+    uint32_t old_ps = ht->phys_slot, old_pg = ht->phys_gen;
+    ht->deferred_uf &= ~need_bits;
+    if (!tm_slot_registered(tm, ht)) {
+        if (ht->is_memoryless && (need_bits & (1u | 4u | 16u))) {
+            ht->is_memoryless = 0u;
+            ht->usage_flags = (ht->usage_flags & ~32u) | 1u;
+            ht->policy_flags = (ht->policy_flags | BS_ANVIL_TEX_POL_EXT_READ_SEEN) &
+                               ~(BS_ANVIL_TEX_POL_MEMLESS_CAND | BS_ANVIL_TEX_POL_PROMOTE_MEMLESS);
+        }
+        if ((need_bits & 4u) != 0u) {
+            ht->policy_flags &= ~(BS_ANVIL_TEX_POL_MEMLESS_CAND | BS_ANVIL_TEX_POL_PROMOTE_MEMLESS);
+        }
+        if ((need_bits & (BS_ANVIL_TEX_USE_SHADER_WRITE | BS_ANVIL_TEX_USE_FORMAT_VIEW |
+                          BS_ANVIL_TEX_USE_SHARED | BS_ANVIL_TEX_USE_MEMORYLESS)) != 0u) {
+            ht->usage_flags  &= ~BS_ANVIL_TEX_USE_LOSSY;
+            ht->policy_flags &= ~BS_ANVIL_TEX_POL_LOSSY;
+        }
+        ht->usage_flags |= need_bits;
+        return;
+    }
+    uint32_t new_low = 0u;
+    int act = tm->deps.tex_policy->tex_require_usage(tm->deps.rg, old_ps, need_bits, &new_low);
+    ht->usage_flags = (ht->usage_flags & ~BS_ANVIL_TEX_USE_MASK) | (new_low & BS_ANVIL_TEX_USE_MASK);
+    if ((new_low & BS_ANVIL_TEX_USE_LOSSY) == 0u) ht->policy_flags &= ~BS_ANVIL_TEX_POL_LOSSY;
+    if (act == BS_ANVIL_TEX_ACT_NONE) return;
+    if (act == BS_ANVIL_TEX_ACT_PROMOTE_COPY) {
+        if ((need_bits & 4u) != 0u) {
+            ht->policy_flags &= ~(BS_ANVIL_TEX_POL_MEMLESS_CAND | BS_ANVIL_TEX_POL_PROMOTE_MEMLESS);
+        }
+        tm_promote_preserve_texels(tm, canon_id, ht, old_ps, old_pg);
+        return;
+    }
+    ht->is_memoryless = 0u;
+    ht->policy_flags  = (ht->policy_flags | BS_ANVIL_TEX_POL_EXT_READ_SEEN) &
+                        ~(BS_ANVIL_TEX_POL_MEMLESS_CAND | BS_ANVIL_TEX_POL_PROMOTE_MEMLESS);
+    if (act == BS_ANVIL_TEX_ACT_DEMOTE_LOSS) tm_emit_demote_loss(tm, canon_id, ht);
+    tm_recreate_phys_inplace(tm, canon_id, ht, BS_NIB_BUILTIN_RECREATE_TRANSIENT);
+}
+
 void p_vk_images_promote_usage(p_vk_images_t *tm, uint32_t vtex_id, uint32_t add_bits) {
     uint32_t canon_id = 0u;
     vk_host_tex_t *ht = tm_resolve_parent_mut(tm, vtex_id, &canon_id);
@@ -462,40 +704,120 @@ void p_vk_images_promote_usage(p_vk_images_t *tm, uint32_t vtex_id, uint32_t add
     if (!vk_mtl_fmt_supports_shader_write(tm->deps.frame, ht->pixel_format) || ht->sample_count > 1u) add_bits &= ~4u;
     if (!vk_mtl_fmt_supports_pfv(ht->pixel_format)) add_bits &= ~16u;
     uint32_t promote = ht->deferred_uf & add_bits;
-    if (promote == 0u) return;
-    int was_memless = ht->is_memoryless ? 1 : 0;
-    uint32_t old_ps = ht->phys_slot, old_pg = ht->phys_gen;
-    ht->deferred_uf &= ~promote;
-    if (ht->is_memoryless && (promote & (1u | 4u | 16u))) { ht->is_memoryless = 0u; ht->usage_flags &= ~32u; }
-    ht->usage_flags |= promote;
-    if (p_vk_images_phys_valid(old_ps) && !ht->phys_deferred) {
-        if (!was_memless) tm_promote_preserve_texels(tm, canon_id, ht, old_ps, old_pg);
-        else tm_recreate_phys_inplace(tm, canon_id, ht, BS_NIB_BUILTIN_RECREATE_TRANSIENT);
-    }
+    if (promote != 0u) tm_apply_usage_require(tm, canon_id, ht, promote);
 }
 
 void p_vk_images_ensure_usage(p_vk_images_t *tm, uint32_t vtex_id, uint32_t need_bits) {
-    if (!tm || !tm->host_tex || vtex_id == 0u || vtex_id >= VK_MAX_HOST_TEX) return;
-    vk_host_tex_t *ht = &tm->host_tex[vtex_id];
-    if (!ht->valid) return;
+    uint32_t canon_id = 0u;
+    vk_host_tex_t *ht = tm_resolve_parent_mut(tm, vtex_id, &canon_id);
+    if (!ht || !ht->valid || ht->is_view || ht->is_bufview) return;
+    if (!vk_mtl_fmt_supports_shader_write(tm->deps.frame, ht->pixel_format) || ht->sample_count > 1u) need_bits &= ~4u;
+    if (!vk_mtl_fmt_supports_pfv(ht->pixel_format)) need_bits &= ~16u;
     uint32_t missing = need_bits & ~ht->usage_flags;
-    if (missing != 0u) { ht->deferred_uf |= missing; p_vk_images_promote_usage(tm, vtex_id, missing); }
+    if (missing != 0u) tm_apply_usage_require(tm, canon_id, ht, missing);
 }
 
-void p_vk_images_note_memless_pass(p_vk_images_t *tm, uint32_t vtex_id) {
+int p_vk_images_note_upload(p_vk_images_t *tm, uint32_t vtex_id, int full_overwrite) {
+    uint32_t canon_id = 0u;
+    vk_host_tex_t *ht = tm_resolve_parent_mut(tm, vtex_id, &canon_id);
+    if (!ht || !ht->valid || ht->is_rt || ht->is_view || ht->is_bufview || ht->is_swapchain ||
+        ht->is_tier2_bc || ht->is_3d || ht->is_cube || ht->sample_count > 1u ||
+        ht->tiling == VK_WIRE_IMG_TILING_LINEAR || !tm_slot_registered(tm, ht) ||
+        !tm->deps.upload_policy || !tm->deps.upload_policy->tex_note_upload) {
+        return 0;
+    }
+    uint32_t new_low = 0u;
+    int act = tm->deps.upload_policy->tex_note_upload(tm->deps.rg, ht->phys_slot, &new_low);
+    if (act != BS_ANVIL_TEX_ACT_MIGRATE_SHARED) return 0;
+
+    uint32_t old_ps = ht->phys_slot, old_pg = ht->phys_gen;
+    ht->usage_flags  = (ht->usage_flags & ~BS_ANVIL_TEX_USE_MASK) | (new_low & BS_ANVIL_TEX_USE_MASK);
+    ht->policy_flags = (ht->policy_flags | BS_ANVIL_TEX_POL_HOT_SHARED) &
+                       ~(BS_ANVIL_TEX_POL_LOSSLESS | BS_ANVIL_TEX_POL_LOSSY);
+    if (full_overwrite) tm_recreate_phys_inplace(tm, canon_id, ht, BS_NIB_BUILTIN_RECREATE_COPIED);
+    else                tm_promote_preserve_texels(tm, canon_id, ht, old_ps, old_pg);
+    if (tm_slot_registered(tm, ht)) {
+        (void)tm->deps.upload_policy->tex_note_upload(tm->deps.rg, ht->phys_slot, NULL);
+    }
+    tm_id_list_add(tm->mem, &tm->hot_shared_vtex, &tm->hot_shared_cnt, &tm->hot_shared_cap, canon_id);
+    return 1;
+}
+
+static void tm_check_cold_demotes(p_vk_images_t *tm) {
+    if (!tm || !tm->host_tex || tm->hot_shared_cnt == 0u ||
+        !tm->deps.upload_policy || !tm->deps.upload_policy->tex_check_cold_demote) {
+        return;
+    }
+    for (uint32_t i = tm->hot_shared_cnt; i > 0u; i--) {
+        uint32_t vid = tm->hot_shared_vtex[i - 1u];
+        if (vid == 0u || vid >= VK_MAX_HOST_TEX) {
+            tm_id_list_remove(tm->hot_shared_vtex, &tm->hot_shared_cnt, vid);
+            continue;
+        }
+        vk_host_tex_t *ht = &tm->host_tex[vid];
+        if (!ht->valid || !tm_slot_registered(tm, ht) ||
+            (ht->policy_flags & BS_ANVIL_TEX_POL_HOT_SHARED) == 0u) {
+            tm_id_list_remove(tm->hot_shared_vtex, &tm->hot_shared_cnt, vid);
+            continue;
+        }
+        uint32_t new_low = 0u;
+        int act = tm->deps.upload_policy->tex_check_cold_demote(tm->deps.rg, ht->phys_slot, &new_low);
+        if (act != BS_ANVIL_TEX_ACT_MIGRATE_PRIVATE) continue;
+        tm_id_list_remove(tm->hot_shared_vtex, &tm->hot_shared_cnt, vid);
+        uint32_t old_ps = ht->phys_slot, old_pg = ht->phys_gen;
+        ht->usage_flags  = (ht->usage_flags & ~BS_ANVIL_TEX_USE_MASK) | (new_low & BS_ANVIL_TEX_USE_MASK);
+        ht->policy_flags = (ht->policy_flags & ~BS_ANVIL_TEX_POL_HOT_SHARED) | BS_ANVIL_TEX_POL_LOSSLESS;
+        tm_promote_preserve_texels(tm, vid, ht, old_ps, old_pg);
+    }
+}
+
+void p_vk_images_note_pass_use(p_vk_images_t *tm, uint32_t vtex_id, int transient_only) {
     vk_host_tex_t *ht = tm_resolve_parent_mut(tm, vtex_id, NULL);
-    if (ht && ht->valid && ht->is_memoryless) ht->memless_used_in_pass = 1u;
+    if (ht && ht->valid && tm_slot_registered(tm, ht)) {
+        tm->deps.tex_policy->tex_note_pass_use(tm->deps.rg, ht->phys_slot, transient_only);
+    }
+}
+
+int p_vk_images_try_promote_memless(p_vk_images_t *tm, uint32_t vtex_id) {
+    uint32_t canon_id = 0u;
+    vk_host_tex_t *ht = tm_resolve_parent_mut(tm, vtex_id, &canon_id);
+    if (!ht || !ht->valid || ht->is_memoryless || ht->is_view || ht->is_bufview || ht->is_swapchain ||
+        ht->real_view_ref_cnt > 0u || ht->bindless_ref_cnt > 0u || !tm_slot_registered(tm, ht)) {
+        return 0;
+    }
+    if (!tm->deps.tex_policy->tex_should_promote_memless(tm->deps.rg, ht->phys_slot)) return 0;
+    ht->is_memoryless = 1u;
+    ht->usage_flags   = (ht->usage_flags & ~(BS_ANVIL_TEX_USE_SHADER_READ | BS_ANVIL_TEX_USE_LOSSY)) | BS_ANVIL_TEX_USE_MEMORYLESS;
+    ht->policy_flags &= ~(BS_ANVIL_TEX_POL_LOSSLESS | BS_ANVIL_TEX_POL_LOSSY | BS_ANVIL_TEX_POL_MEMLESS_CAND |
+                          BS_ANVIL_TEX_POL_PROMOTE_MEMLESS);
+    tm_recreate_phys_inplace(tm, canon_id, ht, 0u);
+    return 1;
 }
 
 int p_vk_images_demote_memoryless(p_vk_images_t *tm, uint32_t vtex_id) {
     uint32_t canon_id = 0u;
     vk_host_tex_t *ht = tm_resolve_parent_mut(tm, vtex_id, &canon_id);
-    if (!ht || !ht->valid || !ht->is_memoryless) return 0;
-    ht->is_memoryless = 0u;
-    ht->usage_flags   = (ht->usage_flags & ~32u) | 1u;
-    if (p_vk_images_phys_valid(ht->phys_slot) && !ht->phys_deferred) {
-        tm_recreate_phys_inplace(tm, canon_id, ht, BS_NIB_BUILTIN_RECREATE_TRANSIENT);
+    if (!ht || !ht->valid) return 0;
+    int cand = (ht->policy_flags & (BS_ANVIL_TEX_POL_MEMLESS_CAND | BS_ANVIL_TEX_POL_PROMOTE_MEMLESS)) != 0u;
+    if (!ht->is_memoryless && !cand) return 0;
+    ht->policy_flags = (ht->policy_flags | BS_ANVIL_TEX_POL_EXT_READ_SEEN) &
+                       ~(BS_ANVIL_TEX_POL_MEMLESS_CAND | BS_ANVIL_TEX_POL_PROMOTE_MEMLESS);
+    if (!tm_slot_registered(tm, ht)) {
+        if (!ht->is_memoryless) return 0;
+        ht->is_memoryless = 0u;
+        ht->usage_flags   = (ht->usage_flags & ~32u) | 1u;
+        return 1;
     }
+    uint32_t new_low = 0u;
+    int act = tm->deps.tex_policy->tex_note_external_read(tm->deps.rg, ht->phys_slot, &new_low);
+    if (act == BS_ANVIL_TEX_ACT_NONE) {
+        ht->is_memoryless = 0u;
+        return 0;
+    }
+    ht->is_memoryless = 0u;
+    ht->usage_flags   = (ht->usage_flags & ~BS_ANVIL_TEX_USE_MASK) | (new_low & BS_ANVIL_TEX_USE_MASK);
+    if (act == BS_ANVIL_TEX_ACT_DEMOTE_LOSS) tm_emit_demote_loss(tm, canon_id, ht);
+    tm_recreate_phys_inplace(tm, canon_id, ht, BS_NIB_BUILTIN_RECREATE_TRANSIENT);
     return 1;
 }
 
@@ -543,6 +865,7 @@ void p_vk_images_destroy_tex(p_vk_images_t *tm, uint32_t vtex_id, uint64_t retir
     int      was_deferred = ht->phys_deferred ? 1 : 0;
     if (ht->tiling == VK_WIRE_IMG_TILING_LINEAR) tm_id_list_remove(tm->linear_vtex, &tm->linear_cnt, vtex_id);
     if (ht->shadow_kind != VK_TEX_SHADOW_NONE) tm_id_list_remove(tm->ycbcr_views, &tm->ycbcr_cnt, vtex_id);
+    if ((ht->policy_flags & BS_ANVIL_TEX_POL_HOT_SHARED) != 0u) tm_id_list_remove(tm->hot_shared_vtex, &tm->hot_shared_cnt, vtex_id);
     bs_mem_zero(tm->mem, ht, sizeof(*ht));
     ht->bindless_elem = 0xFFFFFFFFu;
 
@@ -576,10 +899,12 @@ void p_vk_images_destroy_tex(p_vk_images_t *tm, uint32_t vtex_id, uint64_t retir
 static void tm_apply_img_usage_plan(const p_vk_images_t *tm, uint32_t vid,
                                     vk_host_tex_t *ht, const vk_create_img_pkt_t *p) {
     vk_img_usage_plan_t plan;
-    p_vk_image_layout_plan_usage(tm->deps.frame, p, ht->pixel_format, ht->sample_count, ht->mip_levels,
-                                 tm->deps.tbdr_opt, tm_is_swapchain_id(vid), &plan);
+    p_vk_image_layout_plan_usage(tm->deps.frame, tm->deps.tex_policy, p, ht->pixel_format,
+                                 ht->sample_count, ht->mip_levels, tm->deps.tbdr_opt,
+                                 tm_is_swapchain_id(vid), tm->deps.allow_lossy, &plan);
     ht->width = plan.width; ht->height = plan.height; ht->depth = plan.depth;
-    ht->array_layers = plan.array_layers; ht->usage_flags = plan.usage_flags; ht->deferred_uf = plan.deferred_uf;
+    ht->array_layers = plan.array_layers; ht->usage_flags = plan.usage_flags;
+    ht->deferred_uf = plan.deferred_uf; ht->policy_flags = plan.policy_flags;
     ht->is_rt = plan.is_rt; ht->is_cube = plan.is_cube; ht->is_3d = plan.is_3d;
     ht->is_tier2_bc = plan.is_tier2_bc; ht->explicit_transient = plan.explicit_transient;
     ht->is_memoryless = plan.is_memoryless;
@@ -1070,6 +1395,11 @@ void p_vk_images_upload_image(p_vk_images_t *tm, const vk_upload_img_pkt_t *up, 
 
     uint32_t d_slot = 0u, d_gen = 0u;
     p_vk_images_resolve(tm, tgt_vid, up->gen, host_frame_n, &d_slot, &d_gen);
+    int full_ow = (ht && dx == 0u && dy == 0u && w == ht->width && h_px == ht->height &&
+                   ht->mip_levels <= 1u && ht->array_layers <= 1u && !ht->is_3d) ? 1 : 0;
+    if (p_vk_images_note_upload(tm, tgt_vid, full_ow)) {
+        p_vk_images_resolve(tm, tgt_vid, up->gen, host_frame_n, &d_slot, &d_gen);
+    }
     struct bs_core_cmd_enc *enc = tm_enc(tm);
     if (enc && w > 0u && h_px > 0u && up->data_ref.length > 0u) {
         for (uint32_t lay = 0u; lay < slice_cnt; lay++) {
@@ -1102,7 +1432,12 @@ void p_vk_images_register_sparse_tex(p_vk_images_t *tm, uint32_t slot, uint32_t 
     ht->pixel_format = mtl_fmt; ht->usage_flags = usage_flags;
     p_vk_kit_image_set_id(tm->phys, slot, gen, tid, tm->last_frame_n + 2ull);
     if (tm->deps.rg && slot < BS_ANVIL_MAX_SLOTS) {
-        tm->deps.frame->register_tex(tm->deps.rg, slot, gen, tid, width, height, mtl_fmt, 1u, 1u, 0u);
+        bs_anvil_tex_usage_plan_t pol = { .active_usage = usage_flags & BS_ANVIL_TEX_USE_MASK, .deferred_usage = 0u, .policy_flags = 0u };
+        if (tm->deps.tex_policy && tm->deps.tex_policy->register_tex_ex) {
+            tm->deps.tex_policy->register_tex_ex(tm->deps.rg, slot, gen, tid, width, height, mtl_fmt, 1u, 1u, 0u, &pol);
+        } else {
+            tm->deps.frame->register_tex(tm->deps.rg, slot, gen, tid, width, height, mtl_fmt, 1u, 1u, 0u);
+        }
     }
 }
 
@@ -1793,6 +2128,7 @@ void p_vk_images_on_rg_remap(p_vk_images_t *tm, uint32_t log_slot, uint32_t new_
 }
 
 /* ---- Virtual VkSampler Delegation (p_vk_kit_sampler.c) ---- */
+uint32_t  p_vk_images_alloc_smp_id(p_vk_images_t *tm, uint32_t *out_gen) { return p_vk_kit_sampler_alloc_id(tm ? tm->smp : NULL, out_gen); }
 void      p_vk_images_smp_retire_up_to(p_vk_images_t *tm, uint64_t done_frame) { if (tm) p_vk_kit_sampler_retire_up_to(tm->smp, done_frame); }
 void      p_vk_images_smp_destroy(p_vk_images_t *tm, uint32_t vsmp, uint32_t vgen, uint64_t rf, uint64_t fn) { if (tm) p_vk_kit_sampler_destroy_smp(tm->smp, vsmp, vgen, rf, fn); }
 int       p_vk_images_smp_create(p_vk_images_t *tm, const vk_create_sampler_pkt_t *p, uint64_t fn) { return tm ? p_vk_kit_sampler_create_smp(tm->smp, p, fn) : BS_FORGE_OK; }

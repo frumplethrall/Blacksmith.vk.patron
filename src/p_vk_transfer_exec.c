@@ -471,6 +471,9 @@ void vk_transfer_exec_copy_buf_to_img(vk_transfer_exec_t *tx, const vk_cmd_copy_
     }
     uint32_t d_slot = 0u, d_gen = 0u;
     tx_resolve_tex(tx, dst_vid, c->dst_gen, &d_slot, &d_gen);
+    if (p_vk_images_note_upload(tx->d.tex, dst_vid, 0)) {
+        tx_resolve_tex(tx, dst_vid, c->dst_gen, &d_slot, &d_gen);
+    }
 
     for (uint32_t lay = 0u; lay < lay_info.slice_cnt; lay++) {
         bs_core_blit_copy_t bl;
@@ -1133,6 +1136,7 @@ static void tx_resolve_msaa_color(vk_transfer_exec_t *tx, struct bs_core_cmd_enc
     }
     tx->d.frame->emit_stage_barrier(tx->d.rg, enc, BS_CORE_STAGE_FRAGMENT_BIT | BS_CORE_STAGE_BLIT_BIT,
                                 BS_CORE_STAGE_BLIT_BIT | BS_CORE_STAGE_FRAGMENT_BIT);
+    if (use_tmp) p_vk_images_release_transient_slot(tx->d.tex, res_slot, tx_frame_n(tx));
     vk_pass_hazards_mark_global_dirty(tx->d.hazards);
 }
 
