@@ -52,6 +52,7 @@ struct vk_desc_layout {
     vk_id_pool_t  *dsl_pool;
     uint32_t       dsl_cap;
     vk_host_pl_t  *host_pls;
+    vk_id_pool_t  *pl_pool;
     uint32_t       pl_cap;
 };
 
@@ -80,21 +81,29 @@ static int dl_ensure_dsl(vk_desc_layout_t *l, uint32_t dsl_id) {
     return dl_grow_dsls(l->dsl_cap, nc, l);
 }
 
+static int dl_grow_pls(uint32_t old_cap, uint32_t new_cap, void *ctx) {
+    vk_desc_layout_t *l = (vk_desc_layout_t *)ctx;
+    if (!l || new_cap <= old_cap || new_cap > VK_MAX_HOST_PL) return 0;
+    if (l->host_pls && new_cap <= l->pl_cap) return 1;
+    uint32_t copy_n = (l->pl_cap < new_cap) ? l->pl_cap : new_cap;
+    vk_host_pl_t *np = (vk_host_pl_t *)bs_mem_host_calloc(NULL, new_cap, sizeof(vk_host_pl_t));
+    if (!np) return 0;
+    if (l->host_pls && copy_n > 0u) {
+        bs_mem_copy(NULL, np, (uint64_t)new_cap * sizeof(vk_host_pl_t),
+                    l->host_pls, (uint64_t)copy_n * sizeof(vk_host_pl_t));
+        bs_mem_host_free(NULL, l->host_pls);
+    }
+    l->host_pls = np;
+    l->pl_cap   = new_cap;
+    return 1;
+}
+
 static int dl_ensure_pl(vk_desc_layout_t *l, uint32_t pl_id) {
     if (!l || pl_id == 0u || pl_id >= VK_MAX_HOST_PL) return 0;
     if (pl_id < l->pl_cap && l->host_pls) return 1;
     uint32_t nc = l->pl_cap ? l->pl_cap : VK_DL_INIT_PL;
     while (nc <= pl_id) nc = (nc <= VK_MAX_HOST_PL / 2u) ? (nc * 2u) : VK_MAX_HOST_PL;
-    vk_host_pl_t *np = (vk_host_pl_t *)bs_mem_host_calloc(NULL, nc, sizeof(vk_host_pl_t));
-    if (!np) return 0;
-    if (l->host_pls && l->pl_cap > 0u) {
-        bs_mem_copy(NULL, np, (uint64_t)nc * sizeof(vk_host_pl_t),
-                    l->host_pls, (uint64_t)l->pl_cap * sizeof(vk_host_pl_t));
-        bs_mem_host_free(NULL, l->host_pls);
-    }
-    l->host_pls = np;
-    l->pl_cap   = nc;
-    return 1;
+    return dl_grow_pls(l->pl_cap, nc, l);
 }
 
 static int host_dsl_bl_slice(const vk_host_dsl_t *dsl, uint32_t binding) {
@@ -158,7 +167,9 @@ vk_desc_layout_t *vk_desc_layout_create(const vk_desc_layout_deps_t *deps) {
     vk_id_pool_cfg_t dcfg = { 1u, l->dsl_cap, VK_MAX_HOST_DSL, 0u, 0u };
     l->dsl_pool  = vk_id_pool_create(&dcfg);
     l->host_pls  = (vk_host_pl_t *)bs_mem_host_calloc(NULL, l->pl_cap, sizeof(vk_host_pl_t));
-    if (!l->host_dsls || !l->dsl_pool || !l->host_pls) {
+    vk_id_pool_cfg_t pcfg = { 1u, l->pl_cap, VK_MAX_HOST_PL, 0u, 0u };
+    l->pl_pool   = vk_id_pool_create(&pcfg);
+    if (!l->host_dsls || !l->dsl_pool || !l->host_pls || !l->pl_pool) {
         vk_desc_layout_destroy(l);
         return NULL;
     }
@@ -181,7 +192,16 @@ void vk_desc_layout_destroy(vk_desc_layout_t *l) {
         }
         bs_mem_host_free(NULL, l->host_pls);
     }
+    vk_id_pool_destroy(l->pl_pool);
     bs_mem_host_free(NULL, l);
+}
+
+uint32_t vk_desc_layout_alloc_pl_id(vk_desc_layout_t *l) {
+    if (!l || !l->pl_pool) return 0u;
+    uint32_t id = vk_id_pool_alloc(l->pl_pool, dl_grow_pls, l);
+    if (id == 0u || !l->host_pls || id >= l->pl_cap) return 0u;
+    bs_mem_zero(NULL, &l->host_pls[id], sizeof(l->host_pls[id]));
+    return id;
 }
 
 uint32_t vk_desc_layout_alloc_dsl_id(vk_desc_layout_t *l) {
@@ -581,6 +601,7 @@ void vk_desc_layout_create_pl(vk_desc_layout_t *l, const uint8_t *raw, uint32_t 
     if (!l || !l->host_dsls || !raw || raw_len < sizeof(vk_wire_pl_t)) return;
     const vk_wire_pl_t *wp = (const vk_wire_pl_t *)raw;
     if (!dl_ensure_pl(l, wp->pl_id)) return;
+    if (l->pl_pool) (void)vk_id_pool_claim(l->pl_pool, wp->pl_id);
     vk_host_pl_t *pl = &l->host_pls[wp->pl_id];
     pl_release_dsls(l, pl);
     pl_free_push_dsls(pl);
@@ -663,10 +684,13 @@ void vk_desc_layout_create_pl(vk_desc_layout_t *l, const uint8_t *raw, uint32_t 
 }
 
 void vk_desc_layout_destroy_pl(vk_desc_layout_t *l, uint32_t pl_id) {
-    if (!l || !l->host_pls || pl_id == 0u || pl_id >= l->pl_cap) return;
-    pl_release_dsls(l, &l->host_pls[pl_id]);
-    pl_free_push_dsls(&l->host_pls[pl_id]);
-    bs_mem_zero(NULL, &l->host_pls[pl_id], sizeof(l->host_pls[pl_id]));
+    if (!l || pl_id == 0u || pl_id >= VK_MAX_HOST_PL) return;
+    if (l->host_pls && pl_id < l->pl_cap) {
+        pl_release_dsls(l, &l->host_pls[pl_id]);
+        pl_free_push_dsls(&l->host_pls[pl_id]);
+        bs_mem_zero(NULL, &l->host_pls[pl_id], sizeof(l->host_pls[pl_id]));
+    }
+    if (l->pl_pool) vk_id_pool_free(l->pl_pool, pl_id);
 }
 
 int vk_desc_layout_get_pl_bind_map(const vk_desc_layout_t *l, uint32_t pl_id,

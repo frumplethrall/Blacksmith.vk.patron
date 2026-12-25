@@ -68,6 +68,7 @@ void     vk_desc_layout_resolve_elem(const vk_desc_dsl_view_t *dsl,
                                      uint32_t *out_bind, uint32_t *out_elem);
 
 /* PipelineLayout lifecycle & queries */
+uint32_t vk_desc_layout_alloc_pl_id(vk_desc_layout_t *l);
 void     vk_desc_layout_create_pl(vk_desc_layout_t *l, const uint8_t *raw, uint32_t raw_len);
 void     vk_desc_layout_destroy_pl(vk_desc_layout_t *l, uint32_t pl_id);
 int      vk_desc_layout_get_pl_bind_map(const vk_desc_layout_t *l, uint32_t pl_id,
