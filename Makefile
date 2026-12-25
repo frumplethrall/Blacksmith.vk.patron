@@ -172,6 +172,9 @@ audit: all
 	@python3 scripts/gen_vk_ext_registry.py --self-test
 
 test: all
+	$(BS_CC) $(BS_HOST_CFLAGS) -Ikit_spirv -c tests/test_vk_spv_side_effects_unit.c -o $(OBJ)/test_vk_spv_side_effects_unit.o
+	$(BS_CXX) -arch arm64 $(OBJ)/test_vk_spv_side_effects_unit.o $(LIB_KIT) $(BS_HOST_LDFLAGS) -o $(BUILD)/test_vk_spv_side_effects_unit
+	$(BUILD)/test_vk_spv_side_effects_unit
 	$(BS_CC) $(BS_HOST_CFLAGS) -Iinclude -Itests -c tests/vk_test_harness.c -o $(OBJ)/test_vk_test_harness.o
 	$(BS_CC) $(BS_HOST_CFLAGS) -Iinclude -Itests -c tests/test_vk_feedback_loop_gpu.c -o $(OBJ)/test_vk_feedback_loop_gpu.o
 	$(BS_CXX) -arch arm64 $(OBJ)/test_vk_feedback_loop_gpu.o $(OBJ)/test_vk_test_harness.o $(VK_OBJS) $(LIB_KIT) $(BS_HOST_LDFLAGS) -o $(BUILD)/test_vk_feedback_loop_gpu
