@@ -198,6 +198,8 @@ int      p_vk_gfx_pipes_gpso_has_template(const p_vk_gfx_pipes_t *m, uint32_t vg
 int      p_vk_gfx_pipes_get_cpso_wg(const p_vk_gfx_pipes_t *m, uint32_t vcpso_id, uint32_t out_wg[3]);
 int      p_vk_gfx_pipes_cpso_has_dispatch_base(const p_vk_gfx_pipes_t *m, uint32_t vcpso_id);
 uint32_t p_vk_gfx_pipes_phys_flags(const p_vk_gfx_pipes_t *m, uint32_t phys_slot);
+int      p_vk_gfx_pipes_has_any_discard(const p_vk_gfx_pipes_t *m);
+int      p_vk_gfx_pipes_has_any_pfx_filter(const p_vk_gfx_pipes_t *m);
 
 /* Spec-Constant UBO emission & stats */
 void p_vk_gfx_pipes_emit_gfx_spec_ubo(const p_vk_gfx_pipes_t *m, uint32_t cur_vgpso_id, uint32_t phys_slot);

@@ -1385,6 +1385,7 @@ static int an_hsr_rewrite_pass(p_vk_pass_sched_t *an, const uint8_t *base, uint3
 static const uint8_t *an_hsr_schedule(p_vk_pass_sched_t *an, const uint8_t *base,
                                       uint32_t byte_len, uint32_t *out_len) {
     if (!an || !base || byte_len < 64u || !out_len || !an->deps.hsr_def) return NULL;
+    if (!p_vk_gfx_pipes_has_any_discard(an->deps.pso)) return NULL;
     uint32_t off = 0u, copied = 0u, dst_len = 0u, hoisted = 0u;
     int any = 0;
     const vk_cmd_hdr_t *h;

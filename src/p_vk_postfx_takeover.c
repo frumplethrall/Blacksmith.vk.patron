@@ -735,7 +735,7 @@ void vk_postfx_takeover_scan(vk_postfx_takeover_t *pt, const uint8_t *base, uint
         pt->stats.bail_no_liveness++;
         return;
     }
-    if (!pt->pso || !base || byte_len < 128u) {
+    if (!pt->pso || !p_vk_gfx_pipes_has_any_pfx_filter(pt->pso) || !base || byte_len < 128u) {
         return;
     }
     if (!pt->polish || !pt->polish->vt || !pt->polish->vt->pfx_get_stats || !pt->rg) {

@@ -155,6 +155,8 @@ struct p_vk_gfx_pipes {
     vk_host_gpso_t *host_gpsos;
     vk_id_pool_t   *gpso_pool;
     uint32_t        gpso_cap;
+    uint32_t        discard_pso_cnt;
+    uint32_t        pfx_filter_pso_cnt;
     p_vk_slot_lru_t  *lru;
 
     /* Lazy dynamically-grown per-physical-slot metadata & spec UBOs */
@@ -1299,6 +1301,10 @@ static void gpso_clear_slot(p_vk_gfx_pipes_t *m, uint32_t vgpso_id) {
     if (!m || !m->host_gpsos || vgpso_id == 0u || vgpso_id >= m->gpso_cap) return;
     vk_host_gpso_t *hg = &m->host_gpsos[vgpso_id];
     if (!hg->valid) return;
+    if (hg->fs_has_discard && m->discard_pso_cnt > 0u) m->discard_pso_cnt--;
+    if (hg->pfx_filter.kind != P_VK_KIT_SPIRV_FILTER_NONE && m->pfx_filter_pso_cnt > 0u) {
+        m->pfx_filter_pso_cnt--;
+    }
     p_vk_slot_lru_release(m->lru, hg->phys_slot, vgpso_id);
     uint32_t mids[7] = { hg->tpl.vs_mod_id, hg->tpl.fs_mod_id, hg->tpl.tcs_mod_id,
                          hg->tpl.tes_mod_id, hg->tpl.task_mod_id, hg->tpl.mesh_mod_id, hg->tpl.gs_mod_id };
@@ -1334,6 +1340,8 @@ void p_vk_gfx_pipes_create_gpso(p_vk_gfx_pipes_t *m, uint32_t vgpso_id, uint32_t
         gpso_log_capture(m, vgpso_id, hg);
     }
     gpso_populate_shader_meta(m, hg, d, na_vk);
+    if (hg->fs_has_discard) m->discard_pso_cnt++;
+    if (hg->pfx_filter.kind != P_VK_KIT_SPIRV_FILTER_NONE) m->pfx_filter_pso_cnt++;
 
     p_vk_shader_sched_shader_add_ref(m->deps.comp, d->vs_mod_id);
     p_vk_shader_sched_shader_add_ref(m->deps.comp, d->fs_mod_id);
@@ -1514,6 +1522,14 @@ int p_vk_gfx_pipes_gpso_has_template(const p_vk_gfx_pipes_t *m, uint32_t vgpso_o
         return 1;
     }
     return (pso_lookup_base_job(m, vgpso_or_phys) != NULL) ? 1 : 0;
+}
+
+int p_vk_gfx_pipes_has_any_discard(const p_vk_gfx_pipes_t *m) {
+    return (m && m->discard_pso_cnt > 0u) ? 1 : 0;
+}
+
+int p_vk_gfx_pipes_has_any_pfx_filter(const p_vk_gfx_pipes_t *m) {
+    return (m && m->pfx_filter_pso_cnt > 0u) ? 1 : 0;
 }
 
 int p_vk_gfx_pipes_get_cpso_wg(const p_vk_gfx_pipes_t *m, uint32_t vcpso_id, uint32_t out_wg[3]) {
