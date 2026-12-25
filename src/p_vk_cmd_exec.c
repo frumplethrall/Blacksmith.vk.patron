@@ -47,6 +47,12 @@ struct vk_cmd_exec {
     uint32_t           comp_dirty;
     uint32_t           sec_exec_depth;
     uint32_t           flip_draw_cnt;
+    uint64_t           cmd_epoch;
+    uint64_t           vb_emit_epoch;
+    uint64_t           ib_cache_epoch;
+    uint64_t           vb_bound_epoch[P_VK_BIND_MAX_PULL_BINDS];
+    uint32_t           vb_rel_off[P_VK_BIND_MAX_PULL_BINDS];
+    uint64_t           vb_req_size[P_VK_BIND_MAX_PULL_BINDS];
 };
 
 /* ============================================================================
@@ -1188,6 +1194,13 @@ static void ce_exec_set_viewport(vk_cmd_exec_t *ce, const vk_cmd_viewport_t *c, 
 static void ce_exec_bind_vb(vk_cmd_exec_t *ce, const vk_cmd_bind_vb_t *c) {
     uint32_t bidx = c->binding;
     if (bidx >= P_VK_BIND_MAX_PULL_BINDS) return;
+    int in_pass = vk_pass_exec_is_in_pass(ce->d.pass_exec);
+    if (in_pass && ce->gfx.cur_vb_valid[bidx] &&
+        ce->vb_bound_epoch[bidx] != 0ull && ce->vb_bound_epoch[bidx] == ce->vb_emit_epoch &&
+        ce->gfx.cur_vb_slot[bidx] == c->slot && ce->gfx.cur_vb_gen[bidx] == c->gen &&
+        ce->vb_rel_off[bidx] == c->byte_offset && ce->vb_req_size[bidx] == c->byte_size) {
+        return;
+    }
     uint32_t msl_b = p_vk_kit_spirv_vtx_buf_idx(bidx);
     uint32_t boff = 0u;
     bs_buf_id bbuf = p_vk_kit_buffer_resolve_buf(ce->d.mm, c->slot, c->gen, &boff);
@@ -1196,6 +1209,9 @@ static void ce_exec_bind_vb(vk_cmd_exec_t *ce, const vk_cmd_bind_vb_t *c) {
     ce->gfx.cur_vb_slot[bidx]  = c->slot;
     ce->gfx.cur_vb_gen[bidx]   = c->gen;
     ce->gfx.cur_vb_off[bidx]   = c->byte_offset + boff;
+    ce->vb_rel_off[bidx]       = c->byte_offset;
+    ce->vb_req_size[bidx]      = c->byte_size;
+    ce->vb_bound_epoch[bidx]   = in_pass ? ce->vb_emit_epoch : 0ull;
     uint32_t vb_sz = 0u;
     vk_mem_vbuf_info_t vbi;
     if (c->slot != 0u && p_vk_kit_buffer_vbuf_get_info(ce->d.mm, c->slot, &vbi) && vbi.valid) {
@@ -1220,6 +1236,14 @@ static void ce_exec_bind_vb(vk_cmd_exec_t *ce, const vk_cmd_bind_vb_t *c) {
 }
 
 static void ce_exec_bind_ib(vk_cmd_exec_t *ce, const vk_cmd_bind_ib_t *c) {
+    if (ce->ib_cache_epoch != 0ull && ce->ib_cache_epoch == ce->cmd_epoch &&
+        ce->gfx.ib_slot == c->slot && ce->gfx.ib_gen == c->gen &&
+        ce->gfx.ib_rel_off == c->byte_offset && ce->gfx.ib_byte_size == c->byte_size &&
+        BS_BUF_ID_IS_VALID(ce->gfx.ib_buf)) {
+        ce->gfx.ib_is_u32 = (c->index_type == 1u) ? 1u : 0u;
+        ce->gfx.ib_is_u8  = (c->index_type == 1000265000u) ? 1u : 0u;
+        return;
+    }
     uint32_t boff = 0u;
     ce->gfx.ib_buf         = p_vk_kit_buffer_resolve_buf(ce->d.mm, c->slot, c->gen, &boff);
     ce->gfx.ib_slot        = c->slot;
@@ -1231,6 +1255,7 @@ static void ce_exec_bind_ib(vk_cmd_exec_t *ce, const vk_cmd_bind_ib_t *c) {
     ce->gfx.ib_byte_size   = c->byte_size;
     ce->gfx.ib_avail_bytes = p_vk_kit_buffer_avail_bytes(ce->d.mm, c->slot, c->byte_offset, c->byte_size);
     ce->gfx.ib_is_u8       = (c->index_type == 1000265000u) ? 1u : 0u;
+    ce->ib_cache_epoch     = ce->cmd_epoch;
 }
 
 static void ce_exec_bind_ds_host(vk_cmd_exec_t *ce, const vk_cmd_bind_ds_host_t *dh, uint32_t cmd_size) {
@@ -1647,12 +1672,13 @@ static void ce_run_multiview_subpass(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h,
 }
 
 static void ce_cmd_begin_pass(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) {
+    ce->vb_emit_epoch++;
     uint32_t vmask = ce->gfx.cur_view_active ? 0u : vk_pass_exec_peek_view_mask(ce->d.pass_exec, h);
     if (vmask != 0u) { ce_run_multiview_subpass(ce, h, sc, vmask); return; }
     vk_pass_exec_begin_pass(ce->d.pass_exec, &ce->gfx, h, sc->base, *sc->io_off, sc->byte_len, sc->io_off, sc->io_hdr);
 }
-static void ce_cmd_end_pass(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)h; (void)sc; vk_pass_exec_end_pass(ce->d.pass_exec); }
-static void ce_cmd_end_rp_host(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)h; (void)sc; vk_pass_exec_end_rp_host(ce->d.pass_exec); }
+static void ce_cmd_end_pass(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)h; (void)sc; ce->vb_emit_epoch++; vk_pass_exec_end_pass(ce->d.pass_exec); }
+static void ce_cmd_end_rp_host(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)h; (void)sc; ce->vb_emit_epoch++; vk_pass_exec_end_rp_host(ce->d.pass_exec); }
 static void ce_cmd_bind_pipe(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; ce_exec_bind_pipe(ce, (const vk_cmd_bind_pipe_t *)h); }
 static void ce_cmd_set_raster(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; ce_exec_set_raster_state(ce, (const vk_cmd_set_raster_state_t *)h); }
 static void ce_cmd_set_dyn(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; ce_exec_set_dyn_state(ce, (const vk_cmd_set_dyn_state_t *)h); }
@@ -1663,7 +1689,7 @@ static void ce_cmd_bind_ib(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_c
 static void ce_cmd_bind_ds(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; ce_exec_bind_ds_host(ce, (const vk_cmd_bind_ds_host_t *)h, h->size); }
 static void ce_cmd_push_desc(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; ce_exec_push_desc_host(ce, (const vk_cmd_push_desc_host_t *)h, h->size); }
 static void ce_cmd_set_rend_locs(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; vk_pass_exec_set_rendering_locs(ce->d.pass_exec, &ce->gfx, (const vk_cmd_set_rendering_locs_t *)h); }
-static void ce_cmd_bind_arg(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; ce_exec_bind_arg(ce, (const vk_cmd_bind_arg_t *)h); }
+static void ce_cmd_bind_arg(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; ce->vb_emit_epoch++; ce_exec_bind_arg(ce, (const vk_cmd_bind_arg_t *)h); }
 static void ce_cmd_push_const(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; ce_exec_push_const(ce, (const vk_cmd_push_const_t *)h, h->size); }
 static void ce_cmd_copy_buf(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; vk_transfer_exec_copy_buf(ce->d.transfer, (const vk_cmd_copy_buf_t *)h); }
 static void ce_cmd_update_buf(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; vk_transfer_exec_update_buf(ce->d.transfer, (const vk_cmd_update_buf_t *)h); }
@@ -1688,7 +1714,7 @@ static void ce_cmd_trace_rays(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_strea
 static void ce_cmd_trace_rays_ind(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; if (p_vk_images_has_ycbcr_views(ce->d.tex)) vk_transfer_exec_sync_ycbcr_views(ce->d.transfer); p_vk_rt_pipes_trace_rays_indirect(ce->d.rt_mgr, (const vk_cmd_trace_rays_ind_t *)h, ce->gfx.push_buf); if (p_vk_images_has_ycbcr_views(ce->d.tex)) p_vk_images_bump_all_ycbcr_epochs(ce->d.tex); p_vk_descriptors_invalidate_active_bp(ce->d.desc); }
 static void ce_cmd_fx_encode(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; ce_exec_fx_encode(ce, (const vk_cmd_fx_encode_t *)h); }
 static void ce_cmd_dispatch_ml(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; ce_exec_dispatch_ml(ce, (const vk_cmd_dispatch_ml_t *)h); }
-static void ce_cmd_exec_secondary(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; ce_exec_secondary(ce, (const vk_cmd_exec_secondary_t *)h); }
+static void ce_cmd_exec_secondary(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; ce->vb_emit_epoch++; ce_exec_secondary(ce, (const vk_cmd_exec_secondary_t *)h); }
 static void ce_cmd_copy_buf_to_img(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; vk_transfer_exec_copy_buf_to_img(ce->d.transfer, (const vk_cmd_copy_buf_to_img_t *)h); }
 static void ce_cmd_copy_img(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { vk_transfer_exec_copy_img(ce->d.transfer, (const vk_cmd_copy_img_t *)h, sc->base, *sc->io_off + h->size, sc->byte_len, ce->gfx.cur_bound_ds, ce->gfx.cur_bound_comp_ds); }
 static void ce_cmd_fill_buf(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; vk_transfer_exec_fill_buf(ce->d.transfer, (const vk_cmd_fill_buf_t *)h); p_vk_descriptors_invalidate_active_bp(ce->d.desc); }
@@ -1696,10 +1722,10 @@ static void ce_cmd_clear_img(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream
 static void ce_cmd_resolve_img(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { vk_transfer_exec_resolve_img(ce->d.transfer, (const vk_cmd_resolve_img_t *)h, sc->base, *sc->io_off + h->size, sc->byte_len, ce->gfx.cur_bound_ds, ce->gfx.cur_bound_comp_ds); p_vk_descriptors_invalidate_active_bp(ce->d.desc); }
 static void ce_cmd_copy_img_to_buf(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; vk_transfer_exec_copy_img_to_buf(ce->d.transfer, (const vk_cmd_copy_img_to_buf_t *)h); }
 static void ce_cmd_blit_img(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { vk_transfer_exec_blit_img(ce->d.transfer, (const vk_cmd_blit_img_t *)h, sc->base, *sc->io_off + h->size, sc->byte_len, ce->gfx.cur_bound_ds, ce->gfx.cur_bound_comp_ds); p_vk_descriptors_invalidate_active_bp(ce->d.desc); }
-static void ce_cmd_clear_att(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; vk_pass_exec_clear_att(ce->d.pass_exec, &ce->gfx, (const vk_cmd_clear_att_t *)h); }
-static void ce_cmd_dispatch_ind(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; ce_exec_dispatch_indirect(ce, (const vk_cmd_dispatch_indirect_t *)h); }
-static void ce_cmd_dispatch(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; ce_exec_dispatch(ce, (const vk_cmd_dispatch_t *)h); }
-static void ce_cmd_barrier(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; ce_exec_barrier(ce, h); }
+static void ce_cmd_clear_att(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; ce->vb_emit_epoch++; vk_pass_exec_clear_att(ce->d.pass_exec, &ce->gfx, (const vk_cmd_clear_att_t *)h); }
+static void ce_cmd_dispatch_ind(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; ce->vb_emit_epoch++; ce_exec_dispatch_indirect(ce, (const vk_cmd_dispatch_indirect_t *)h); }
+static void ce_cmd_dispatch(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; ce->vb_emit_epoch++; ce_exec_dispatch(ce, (const vk_cmd_dispatch_t *)h); }
+static void ce_cmd_barrier(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; ce->vb_emit_epoch++; ce_exec_barrier(ce, h); }
 static void ce_cmd_bind_xfb_bufs(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; p_vk_xfb_bind_buffers(ce->d.xfb, (const vk_cmd_bind_xfb_bufs_t *)h); }
 static void ce_cmd_begin_xfb(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; p_vk_xfb_begin(ce->d.xfb, (const vk_cmd_xfb_state_t *)h); }
 static void ce_cmd_end_xfb(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_ctx_t *sc) { (void)sc; p_vk_xfb_end(ce->d.xfb, (const vk_cmd_xfb_state_t *)h); }
@@ -1752,6 +1778,8 @@ static void ce_dispatch_cmd(vk_cmd_exec_t *ce, const vk_cmd_hdr_t *h, ce_stream_
 
 void vk_cmd_exec_run(vk_cmd_exec_t *ce, const uint8_t *base, uint32_t byte_len) {
     if (!ce || !base) return;
+    ce->cmd_epoch++;
+    ce->vb_emit_epoch++;
     uint64_t exec_t0 = (ce->sec_exec_depth == 0u) ? bs_nibbler_station_begin(ce->d.nibbler) : 0ull;
     if (ce->d.on_cmdbuf_active) ce->d.on_cmdbuf_active(ce->d.cb_ctx);
     p_vk_descriptors_prepare_cmdbuf(ce->d.desc, base, byte_len);
