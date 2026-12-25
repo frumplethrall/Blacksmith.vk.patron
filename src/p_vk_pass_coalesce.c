@@ -588,15 +588,11 @@ uint8_t vk_pass_coalesce_eval_standin_safe(vk_pass_coalesce_t *coal,
     }
     coal_standin_push(atts, &n, cap, c->depth_resolve_slot, 1, 1);
 
-    uint8_t allow = (!sc->is_attachmentless && !sc->psr->pass_has_side_effects &&
-                     !sc->psr->pass_uses_occ_query) ? 1u : 0u;
-    uint32_t has_escape = 0u;
+    uint8_t allow = (!sc->is_attachmentless && n > 0u && !sc->psr->pass_uses_occ_query) ? 1u : 0u;
     for (uint32_t i = 0u; i < n; i++) {
         if (!atts[i].escapes) continue;
-        has_escape = 1u;
         if (allow && !p_vk_images_is_recurring_rt(coal->d.tex, atts[i].vtex, sc->flip_seq)) allow = 0u;
     }
-    if (!has_escape) allow = 0u;
     for (uint32_t i = 0u; i < n; i++) {
         if (atts[i].rebuilt) p_vk_images_note_rt_pass(coal->d.tex, atts[i].vtex, sc->flip_seq, 1);
     }

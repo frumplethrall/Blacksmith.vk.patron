@@ -1686,7 +1686,7 @@ void vk_pass_exec_begin_pass_view(vk_pass_exec_t *pe, vk_gfx_state_t *st,
             pe->mrt_map_cnt            = mout.map_count;
             bs_mem_copy(NULL, pe->mrt_l2p, sizeof(pe->mrt_l2p), mout.l2p, sizeof(pe->mrt_l2p));
             pe->pass_standin_allowed = (vk_pass_coalesce_mrt_sup_standin_allowed(pe->coal) &&
-                                        !ctx.psr.pass_has_side_effects && !ctx.psr.pass_uses_occ_query) ? 1u : 0u;
+                                        !ctx.psr.pass_uses_occ_query) ? 1u : 0u;
             pe->pass_depth_fmt = pe_depth_slot_fmt(pe, ctx.c->depth_slot, ctx.c->depth_slot, ctx.c->stencil_pack);
             pe_restore_pass_bindings(pe, st, &ctx);
             return;
