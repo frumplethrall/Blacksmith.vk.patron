@@ -48,6 +48,7 @@ typedef struct vk_async_item {
 } vk_async_item_t;
 
 #define VK_ASYNC_ARENA_BYTES (2u * 1024u * 1024u)
+#define VK_ASYNC_BATCH_MAX   8u
 
 typedef struct vk_async_q {
     bs_os_thread_t  *thread;
@@ -60,6 +61,8 @@ typedef struct vk_async_q {
     int              started;
     int              stop;
     int              worker_busy;
+    int              worker_sleeping;
+    uint32_t         space_waiters;
     uint32_t         sync_busy;
     uint32_t         active_flag;
     uint32_t         head;
@@ -193,16 +196,19 @@ static int pr_drain_pred(void *p) {
 static void pr_async_worker_main(void *arg) {
     vk_parallel_rec_t *pr = (vk_parallel_rec_t *)arg;
     vk_async_q_t *q = &pr->async_q;
-    bs_os_thread_set_qos(BS_OS_QOS_USER_INITIATED, 0);
+    bs_os_thread_set_qos(BS_OS_QOS_USER_INTERACTIVE, 0);
+    vk_async_item_t batch[VK_ASYNC_BATCH_MAX];
     bs_lock_lock(&q->mtx);
     for (;;) {
         while (q->count == 0u && !q->stop) {
-            q->worker_busy = 0;
+            q->worker_busy     = 0;
+            q->worker_sleeping = 1;
             __atomic_store_n(&q->active_flag, 0u, __ATOMIC_RELEASE);
             bs_lock_unlock(&q->mtx);
             bs_waitword_wake_all(&q->drain_ww);
             (void)bs_waitword_wait(&q->work_ww, pr_work_pred, q, BS_FUTEX_INFINITE);
             bs_lock_lock(&q->mtx);
+            q->worker_sleeping = 0;
         }
         if (q->stop && q->count == 0u) {
             q->worker_busy = 0;
@@ -211,42 +217,54 @@ static void pr_async_worker_main(void *arg) {
             bs_waitword_wake_all(&q->drain_ww);
             return;
         }
-        vk_async_item_t item = q->items[q->head];
-        q->items[q->head].heap_body      = NULL;
-        q->items[q->head].uma_copy       = NULL;
-        q->items[q->head].uma_from_arena = 0u;
-        q->head = (q->head + 1u) & (VK_ASYNC_Q_SLOTS - 1u);
-        uint32_t new_cnt = q->count - 1u;
-        __atomic_store_n(&q->count, new_cnt, __ATOMIC_RELEASE);
+        uint32_t n = 0u;
+        while (n < VK_ASYNC_BATCH_MAX && q->count > 0u) {
+            batch[n] = q->items[q->head];
+            q->items[q->head].heap_body      = NULL;
+            q->items[q->head].uma_copy       = NULL;
+            q->items[q->head].uma_from_arena = 0u;
+            q->head = (q->head + 1u) & (VK_ASYNC_Q_SLOTS - 1u);
+            q->count--;
+            n++;
+        }
+        __atomic_store_n(&q->count, q->count, __ATOMIC_RELEASE);
         q->worker_busy = 1;
         __atomic_store_n(&q->active_flag, 1u, __ATOMIC_RELEASE);
+        int wake_space = (q->space_waiters > 0u) ? 1 : 0;
         bs_lock_unlock(&q->mtx);
-        if (new_cnt == VK_ASYNC_Q_SLOTS - 1u) bs_waitword_wake_all(&q->space_ww);
+        if (wake_space) bs_waitword_wake_all(&q->space_ww);
 
-        uint64_t t0_w = bs_nibbler_station_begin(pr->d.nibbler);
         if (pr->d.lock_state) pr->d.lock_state(pr->d.cb_ctx);
-        if (item.async_commit_mode != 0u) {
-            uint32_t cflags = (item.async_commit_mode == 2u) ? 2u : 0u;
-            if (pr->d.commit_frame) (void)pr->d.commit_frame(pr->d.cb_ctx, cflags, item.explicit_fn);
-        } else {
-            const void *body = item.heap_body ? (const void *)item.heap_body : (const void *)item.inline_body;
-            if (pr->d.set_async_uma_override) {
-                pr->d.set_async_uma_override(pr->d.cb_ctx, item.uma_copy, item.uma_copy_off, item.uma_copy_len);
+        for (uint32_t i = 0u; i < n; i++) {
+            uint64_t t0_w = bs_nibbler_station_begin(pr->d.nibbler);
+            if (batch[i].async_commit_mode != 0u) {
+                uint32_t cflags = (batch[i].async_commit_mode == 2u) ? 2u : 0u;
+                if (pr->d.commit_frame) (void)pr->d.commit_frame(pr->d.cb_ctx, cflags, batch[i].explicit_fn);
+            } else {
+                const void *body = batch[i].heap_body ? (const void *)batch[i].heap_body : (const void *)batch[i].inline_body;
+                if (pr->d.set_async_uma_override) {
+                    pr->d.set_async_uma_override(pr->d.cb_ctx, batch[i].uma_copy, batch[i].uma_copy_off, batch[i].uma_copy_len);
+                }
+                if (pr->d.on_record) (void)pr->d.on_record(pr->d.cb_ctx, batch[i].vk_kind, body, batch[i].in_len);
+                if (pr->d.set_async_uma_override) pr->d.set_async_uma_override(pr->d.cb_ctx, NULL, 0u, 0u);
             }
-            if (pr->d.on_record) (void)pr->d.on_record(pr->d.cb_ctx, item.vk_kind, body, item.in_len);
-            if (pr->d.set_async_uma_override) pr->d.set_async_uma_override(pr->d.cb_ctx, NULL, 0u, 0u);
+            bs_nibbler_station_end(pr->d.nibbler, "subsys.vk", "vk_worker_exec", 4000u, t0_w,
+                                   batch[i].vk_kind, batch[i].in_len, __func__);
         }
         if (pr->d.unlock_state) pr->d.unlock_state(pr->d.cb_ctx);
-        bs_nibbler_station_end(pr->d.nibbler, "subsys.vk", "vk_worker_exec", 4000u, t0_w,
-                               item.vk_kind, item.in_len, __func__);
-        bs_mem_host_free(NULL, item.heap_body);
-        if (!item.uma_from_arena) bs_mem_host_free(NULL, item.uma_copy);
+
+        uint32_t arena_freed = 0u, last_arena_end = 0u;
+        for (uint32_t i = 0u; i < n; i++) {
+            bs_mem_host_free(NULL, batch[i].heap_body);
+            if (batch[i].uma_from_arena) { arena_freed++; last_arena_end = batch[i].arena_end; }
+            else                         { bs_mem_host_free(NULL, batch[i].uma_copy); }
+        }
 
         bs_lock_lock(&q->mtx);
-        if (item.uma_from_arena) {
-            if (q->arena_live > 0u) q->arena_live--;
+        if (arena_freed > 0u) {
+            q->arena_live = (q->arena_live > arena_freed) ? (q->arena_live - arena_freed) : 0u;
             if (q->arena_live == 0u) { q->arena_head = 0u; q->arena_tail = 0u; }
-            else                     { q->arena_head = item.arena_end; }
+            else                     { q->arena_head = last_arena_end; }
         }
     }
 }
@@ -368,11 +386,13 @@ static int pr_async_wait_space_locked(vk_parallel_rec_t *pr, uint32_t vk_kind, u
     vk_async_q_t *q = &pr->async_q;
     if (q->count >= VK_ASYNC_Q_SLOTS && !q->stop) {
         uint64_t t0_sp = bs_nibbler_station_begin(pr->d.nibbler);
+        q->space_waiters++;
         while (q->count >= VK_ASYNC_Q_SLOTS && !q->stop) {
             bs_lock_unlock(&q->mtx);
             (void)bs_waitword_wait(&q->space_ww, pr_space_pred, q, BS_FUTEX_INFINITE);
             bs_lock_lock(&q->mtx);
         }
+        q->space_waiters--;
         bs_nibbler_station_end(pr->d.nibbler, "subsys.vk", "vk_async_q_full", 1000u, t0_sp,
                                vk_kind, in_len, __func__);
     }
@@ -555,8 +575,10 @@ static int pr_try_async_sync_commit(vk_parallel_rec_t *pr, const vk_ask_pkt_t *a
             wait_fn      = q->fn_seq;
         }
     }
+    int wake_w = (enqueued && q->worker_sleeping) ? 1 : 0;
+    if (wake_w) q->worker_sleeping = 0;
     bs_lock_unlock(&q->mtx);
-    if (enqueued) bs_waitword_wake_one(&q->work_ww);
+    if (wake_w) bs_waitword_wake_one(&q->work_ww);
     if (!ok) return 0;
     vk_ans_sync_pkt_t sans;
     bs_mem_zero(NULL, &sans, sizeof(sans));
@@ -593,9 +615,11 @@ int vk_parallel_rec_try_exec_op_async(vk_parallel_rec_t *pr, uint32_t vk_kind,
                 }
                 int ok = pr_async_enqueue_locked(pr, vk_kind, in_body, in_len, 0u, 0ull);
                 if (ok && !pr_vk_op_is_pure_cpu(vk_kind)) q->has_uncommitted_work = 1u;
+                int wake_w = (ok && q->worker_sleeping) ? 1 : 0;
+                if (wake_w) q->worker_sleeping = 0;
                 bs_lock_unlock(&q->mtx);
                 if (ok) {
-                    bs_waitword_wake_one(&q->work_ww);
+                    if (wake_w) bs_waitword_wake_one(&q->work_ww);
                     return 1;
                 }
             } else {
