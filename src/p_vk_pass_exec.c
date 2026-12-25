@@ -468,21 +468,26 @@ void vk_pass_exec_emit_vp_sc(const vk_pass_exec_t *pe, vk_gfx_state_t *st) {
 
 void vk_pass_exec_emit_raster_state(const vk_pass_exec_t *pe, const vk_gfx_state_t *st, uint32_t mask) {
     if (!pe || !st) return;
-    bs_core_raster_state_t rs;
-    bs_mem_zero(NULL, &rs, sizeof(rs));
-    rs.mask = mask;
-    rs.depth_bias = st->cur_depth_bias_en ? st->cur_depth_bias : 0.0f;
-    rs.slope_scale = st->cur_depth_bias_en ? st->cur_slope_scale : 0.0f;
-    rs.bias_clamp = st->cur_depth_bias_en ? st->cur_bias_clamp : 0.0f;
-    rs.depth_clip_clamp = st->cur_depth_clip_clamp; rs.fill_mode_lines = st->cur_wide_line ? 0u : st->cur_fill_mode_lines;
-    bs_mem_copy(NULL, rs.blend_rgba, sizeof(rs.blend_rgba), st->cur_blend_rgba, sizeof(rs.blend_rgba));
+    struct bs_core_cmd_enc *enc = pe_enc(pe);
+    if (!enc || !pe->d.frame || !pe->d.frame->enc_set_raster_state) return;
+    float db_min = 0.0f, db_max = 1.0f;
     if (st->cur_depth_bounds_en && !st->cur_depth_bounds_empty && vk_pass_exec_has_depth_att(pe)) {
         float mn = st->cur_depth_bounds_min < 0.0f ? 0.0f : st->cur_depth_bounds_min;
         float mx = st->cur_depth_bounds_max > 1.0f ? 1.0f : st->cur_depth_bounds_max;
-        rs.depth_bounds_min = mn; rs.depth_bounds_max = (mx >= mn) ? mx : mn;
-    } else { rs.depth_bounds_min = 0.0f; rs.depth_bounds_max = 1.0f; }
-    struct bs_core_cmd_enc *enc = pe_enc(pe);
-    if (enc && pe->d.frame && pe->d.frame->enc_set_raster_state) pe->d.frame->enc_set_raster_state(enc, &rs);
+        db_min = mn; db_max = (mx >= mn) ? mx : mn;
+    }
+    bs_core_raster_state_t rs = {
+        .mask             = mask,
+        .depth_bias       = st->cur_depth_bias_en ? st->cur_depth_bias : 0.0f,
+        .slope_scale      = st->cur_depth_bias_en ? st->cur_slope_scale : 0.0f,
+        .bias_clamp       = st->cur_depth_bias_en ? st->cur_bias_clamp : 0.0f,
+        .depth_clip_clamp = st->cur_depth_clip_clamp,
+        .fill_mode_lines  = st->cur_wide_line ? 0u : st->cur_fill_mode_lines,
+        .blend_rgba       = { st->cur_blend_rgba[0], st->cur_blend_rgba[1], st->cur_blend_rgba[2], st->cur_blend_rgba[3] },
+        .depth_bounds_min = db_min,
+        .depth_bounds_max = db_max,
+    };
+    pe->d.frame->enc_set_raster_state(enc, &rs);
 }
 
 int vk_pass_exec_pso_matches_pass(const vk_pass_exec_t *pe, uint32_t base_slot, uint8_t vp_neg) {

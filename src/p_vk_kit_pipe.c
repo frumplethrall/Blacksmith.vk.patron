@@ -744,23 +744,25 @@ bs_ml_pso_id p_vk_kit_pipe_resolve_ml_pso(const p_vk_kit_pipe_t *kp, uint32_t sl
 void p_vk_kit_pipe_resolve_pso_ids(p_vk_kit_pipe_t *kp, const bs_core_set_pso_t *p,
                                    bs_core_cmd_set_pso_ids_t *out) {
     if (!out) return;
-    (void)bs_mem_zero(NULL, out, sizeof(*out));
-    if (!p) return;
-    out->diag_slot = p->pso_slot;
-    out->diag_gen  = p->pso_gen;
-    out->diag_oob  = (p->pso_slot == 0u || p->pso_slot >= kKpTblCaps[KP_TBL_PSO]) ? 1u : 0u;
+    if (!p) { *out = (bs_core_cmd_set_pso_ids_t){ 0 }; return; }
+    uint32_t oob = (p->pso_slot == 0u || p->pso_slot >= kKpTblCaps[KP_TBL_PSO]) ? 1u : 0u;
+    *out = (bs_core_cmd_set_pso_ids_t){
+        .diag_slot = p->pso_slot,
+        .diag_gen  = p->pso_gen,
+        .diag_oob  = oob,
+    };
     if (!kp) return;
     int has_si = (p->stand_in_pso_slot > 0u && p->stand_in_pso_slot < kKpTblCaps[KP_TBL_PSO]) ? 1 : 0;
-    if (!out->diag_oob) out->pso_id = p_vk_kit_pipe_resolve_pso(kp, p->pso_slot, p->pso_gen);
+    if (!oob) out->pso_id = p_vk_kit_pipe_resolve_pso(kp, p->pso_slot, p->pso_gen);
     if (has_si) out->standin_id = p_vk_kit_pipe_resolve_pso(kp, p->stand_in_pso_slot, p->stand_in_pso_gen);
-    if (!out->diag_oob && !BS_PSO_ID_IS_VALID(out->pso_id) && !BS_PSO_ID_IS_VALID(out->standin_id)) {
+    if (!oob && !BS_PSO_ID_IS_VALID(out->pso_id) && !BS_PSO_ID_IS_VALID(out->standin_id)) {
         uint64_t r0 = 0ull, r1 = 0ull;
         kp_tbl_wait_resolve_pair(kp, KP_TBL_PSO, p->pso_slot, p->pso_gen,
                                  has_si ? p->stand_in_pso_slot : 0u,
                                  has_si ? p->stand_in_pso_gen : 0u, &r0, &r1);
         out->pso_id     = (bs_pso_id){ r0 };
         out->standin_id = (bs_pso_id){ r1 };
-    } else if (!out->diag_oob && has_si && !BS_PSO_ID_IS_VALID(out->standin_id)) {
+    } else if (!oob && has_si && !BS_PSO_ID_IS_VALID(out->standin_id)) {
         out->standin_id = p_vk_kit_pipe_wait_resolve_pso(kp, p->stand_in_pso_slot, p->stand_in_pso_gen);
     }
 }
@@ -768,15 +770,15 @@ void p_vk_kit_pipe_resolve_pso_ids(p_vk_kit_pipe_t *kp, const bs_core_set_pso_t 
 void p_vk_kit_pipe_resolve_ds_ids(const p_vk_kit_pipe_t *kp, const bs_core_set_ds_t *d,
                                   bs_core_cmd_set_ds_ids_t *out) {
     if (!out) return;
-    (void)bs_mem_zero(NULL, out, sizeof(*out));
-    if (!d) return;
-    out->stencil_ref = d->stencil_ref;
-    out->diag_slot   = d->ds_slot;
-    out->diag_gen    = d->ds_gen;
-    out->diag_oob    = (d->ds_slot >= kKpTblCaps[KP_TBL_DS]) ? 1u : 0u;
-    if (kp && d->ds_slot > 0u && !out->diag_oob) {
-        out->ds_id = p_vk_kit_pipe_resolve_ds(kp, d->ds_slot, d->ds_gen);
-    }
+    if (!d) { *out = (bs_core_cmd_set_ds_ids_t){ 0 }; return; }
+    uint32_t oob = (d->ds_slot >= kKpTblCaps[KP_TBL_DS]) ? 1u : 0u;
+    *out = (bs_core_cmd_set_ds_ids_t){
+        .ds_id       = (kp && d->ds_slot > 0u && !oob) ? p_vk_kit_pipe_resolve_ds(kp, d->ds_slot, d->ds_gen) : (bs_ds_id){ 0ull },
+        .stencil_ref = d->stencil_ref,
+        .diag_slot   = d->ds_slot,
+        .diag_gen    = d->ds_gen,
+        .diag_oob    = oob,
+    };
 }
 
 bs_cpso_id p_vk_kit_pipe_resolve_dispatch_cpso(p_vk_kit_pipe_t *kp, const bs_core_dispatch_t *dp,
