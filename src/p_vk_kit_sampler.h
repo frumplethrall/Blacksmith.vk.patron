@@ -38,6 +38,7 @@ typedef struct vk_smp_info {
 p_vk_kit_sampler_t *p_vk_kit_sampler_create(const p_vk_kit_sampler_deps_t *deps);
 void          p_vk_kit_sampler_destroy(p_vk_kit_sampler_t *sm);
 
+uint32_t  p_vk_kit_sampler_alloc_id(p_vk_kit_sampler_t *sm, uint32_t *out_gen);
 void      p_vk_kit_sampler_retire_up_to(p_vk_kit_sampler_t *sm, uint64_t done_frame);
 int       p_vk_kit_sampler_create_smp(p_vk_kit_sampler_t *sm, const vk_create_sampler_pkt_t *p, uint64_t host_frame_n);
 void      p_vk_kit_sampler_destroy_smp(p_vk_kit_sampler_t *sm, uint32_t vsmp, uint32_t vgen,

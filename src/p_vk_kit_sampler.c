@@ -9,6 +9,7 @@
 #include "bs_bellows_mem_ops.h"
 #include "bs_forge_resource_contract.h"
 #include "p_vk_internal.h"
+#include "p_vk_id_pool.h"
 #include "p_vk_abi_maps.h"
 #include "bs_abi_vk_wire.h"
 
@@ -46,6 +47,7 @@ typedef struct vk_smp_dedup_ent {
 struct p_vk_kit_sampler {
     p_vk_kit_sampler_deps_t  deps;
     vk_host_smp_t     *host_smp;
+    vk_id_pool_t      *smp_pool;
     bs_smp_id          builtin[VK_SMP_BI_COUNT];
     vk_smp_dedup_ent_t dedup[VK_SMP_DEDUP_CAP];
 };
@@ -77,7 +79,12 @@ p_vk_kit_sampler_t *p_vk_kit_sampler_create(const p_vk_kit_sampler_deps_t *deps)
     if (!sm) return NULL;
     if (deps) sm->deps = *deps;
     sm->host_smp = (vk_host_smp_t *)bs_mem_host_calloc(NULL, VK_MAX_HOST_SMP, sizeof(vk_host_smp_t));
-    if (!sm->host_smp) {
+    vk_id_pool_cfg_t scfg = { 1u, VK_MAX_HOST_SMP, VK_MAX_HOST_SMP,
+                              VK_WIRE_RESERVED_SMP_LO, VK_WIRE_RESERVED_SMP_HI };
+    sm->smp_pool = vk_id_pool_create_gen(&scfg);
+    if (!sm->host_smp || !sm->smp_pool) {
+        vk_id_pool_destroy(sm->smp_pool);
+        bs_mem_host_free(NULL, sm->host_smp);
         bs_mem_host_free(NULL, sm);
         return NULL;
     }
@@ -101,8 +108,15 @@ void p_vk_kit_sampler_destroy(p_vk_kit_sampler_t *sm) {
             sm->builtin[i] = (bs_smp_id){ 0ull };
         }
     }
+    vk_id_pool_destroy(sm->smp_pool);
     bs_mem_host_free(NULL, sm->host_smp);
     bs_mem_host_free(NULL, sm);
+}
+
+uint32_t p_vk_kit_sampler_alloc_id(p_vk_kit_sampler_t *sm, uint32_t *out_gen) {
+    if (out_gen) *out_gen = 0u;
+    if (!sm || !sm->smp_pool) return 0u;
+    return vk_id_pool_alloc_gen(sm->smp_pool, NULL, NULL, out_gen);
 }
 
 void p_vk_kit_sampler_retire_up_to(p_vk_kit_sampler_t *sm, uint64_t done_frame) {
@@ -110,8 +124,8 @@ void p_vk_kit_sampler_retire_up_to(p_vk_kit_sampler_t *sm, uint64_t done_frame) 
     (void)done_frame;
 }
 
-void p_vk_kit_sampler_destroy_smp(p_vk_kit_sampler_t *sm, uint32_t vsmp, uint32_t vgen,
-                            uint64_t retire_after_frame, uint64_t host_frame_n) {
+static void sm_clear_slot(p_vk_kit_sampler_t *sm, uint32_t vsmp, uint32_t vgen,
+                          uint64_t retire_after_frame, uint64_t host_frame_n) {
     if (!sm || !sm->host_smp || vsmp == 0u || vsmp >= VK_MAX_HOST_SMP) return;
     vk_host_smp_t *hs = &sm->host_smp[vsmp];
     if (!hs->valid || (vgen != 0u && hs->vgen != vgen)) return;
@@ -130,11 +144,19 @@ void p_vk_kit_sampler_destroy_smp(p_vk_kit_sampler_t *sm, uint32_t vsmp, uint32_
     (void)bs_mem_zero(NULL, hs, sizeof(*hs));
 }
 
+void p_vk_kit_sampler_destroy_smp(p_vk_kit_sampler_t *sm, uint32_t vsmp, uint32_t vgen,
+                            uint64_t retire_after_frame, uint64_t host_frame_n) {
+    if (!sm || vsmp == 0u || vsmp >= VK_MAX_HOST_SMP) return;
+    sm_clear_slot(sm, vsmp, vgen, retire_after_frame, host_frame_n);
+    if (sm->smp_pool) vk_id_pool_free_gen(sm->smp_pool, vsmp, vgen);
+}
+
 int p_vk_kit_sampler_create_smp(p_vk_kit_sampler_t *sm, const vk_create_sampler_pkt_t *p, uint64_t host_frame_n) {
     if (!sm || !p || !sm->host_smp || p->slot == 0u || p->slot >= VK_MAX_HOST_SMP) return BS_FORGE_OK;
     uint32_t vsmp = p->slot;
+    if (sm->smp_pool) (void)vk_id_pool_claim(sm->smp_pool, vsmp);
     if (sm->host_smp[vsmp].valid) {
-        p_vk_kit_sampler_destroy_smp(sm, vsmp, 0u, host_frame_n + 2ull, host_frame_n);
+        sm_clear_slot(sm, vsmp, 0u, host_frame_n + 2ull, host_frame_n);
     }
     uint32_t linear = 1u, clamp = 0u;
     vk_mtl_decode_sampler_desc(p, &linear, &clamp);
