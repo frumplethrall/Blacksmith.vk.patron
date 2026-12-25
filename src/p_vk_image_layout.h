@@ -12,8 +12,9 @@
 extern "C" {
 #endif
 
-typedef struct bs_forge_frame_contract_v1 bs_forge_frame_contract_v1_t;
-typedef struct vk_create_img_pkt          vk_create_img_pkt_t;
+typedef struct bs_forge_frame_contract_v1    bs_forge_frame_contract_v1_t;
+typedef struct bs_forge_frame_tex_policy_v1  bs_forge_frame_tex_policy_v1_t;
+typedef struct vk_create_img_pkt             vk_create_img_pkt_t;
 typedef struct vk_upload_img_pkt          vk_upload_img_pkt_t;
 typedef struct vk_ask_mem_req_in          vk_ask_mem_req_in_t;
 typedef struct vk_ans_mem_req_pkt         vk_ans_mem_req_pkt_t;
@@ -35,6 +36,7 @@ typedef struct vk_img_usage_plan {
     uint32_t height;
     uint32_t usage_flags;
     uint32_t deferred_uf;
+    uint32_t policy_flags;
     uint16_t array_layers;
     uint16_t depth;
     uint8_t  is_rt;
@@ -122,9 +124,11 @@ void p_vk_image_layout_calc_geom_subres(const bs_forge_frame_contract_v1_t *fram
                                         uint32_t aspect, uint32_t mip, uint32_t lay,
                                         vk_ans_subres_layout_pkt_t *lans);
 void p_vk_image_layout_plan_usage(const bs_forge_frame_contract_v1_t *frame,
+                                  const bs_forge_frame_tex_policy_v1_t *tex_policy,
                                   const vk_create_img_pkt_t *p, uint32_t mtl_fmt,
                                   uint32_t sample_count, uint32_t mip_levels,
-                                  int tbdr_opt, int is_swapchain, vk_img_usage_plan_t *out);
+                                  int tbdr_opt, int is_swapchain, int allow_lossy,
+                                  vk_img_usage_plan_t *out);
 uint32_t p_vk_image_layout_resolve_view_type(uint32_t sample_count, int is_3d, int is_cube,
                                              uint32_t par_w, uint32_t par_h, uint32_t par_lays,
                                              uint32_t raw_vt, uint32_t layer_count,

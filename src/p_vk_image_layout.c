@@ -274,9 +274,11 @@ void p_vk_image_layout_calc_geom_subres(const bs_forge_frame_contract_v1_t *fram
 }
 
 void p_vk_image_layout_plan_usage(const bs_forge_frame_contract_v1_t *frame,
+                                  const bs_forge_frame_tex_policy_v1_t *tex_policy,
                                   const vk_create_img_pkt_t *p, uint32_t mtl_fmt,
                                   uint32_t sample_count, uint32_t mip_levels,
-                                  int tbdr_opt, int is_swapchain, vk_img_usage_plan_t *out) {
+                                  int tbdr_opt, int is_swapchain, int allow_lossy,
+                                  vk_img_usage_plan_t *out) {
     if (!p || !out) return;
     bs_mem_zero(NULL, out, sizeof(*out));
     uint32_t w    = p->width ? p->width : 1u;
@@ -292,9 +294,9 @@ void p_vk_image_layout_plan_usage(const bs_forge_frame_contract_v1_t *frame,
     int is_bc      = (frame && frame->fmt_block_info && frame->fmt_block_info(mtl_fmt, NULL, NULL) > 0u);
     int bgra4_swiz = (p->pixel_format == 3u && !(vkf & VK_WIRE_IMG_CREATE_MUTABLE_FMT));
     int fmt_promo  = (p->pixel_format != 0u && mtl_fmt != vk_map_vk_fmt_to_mtl(p->pixel_format));
-    uint32_t uf     = (bgra4_swiz ? BS_CORE_TEX_USAGE_SWIZZLE_BGRA : 0u) |
-                      (vk_mtl_fmt_needs_no_gpu_opt(mtl_fmt) ? BS_CORE_TEX_USAGE_NO_GPU_OPT : 0u);
-    uint32_t def_uf = 0u;
+    uint32_t decl_u = (bgra4_swiz ? BS_ANVIL_TEX_USE_SWIZZLE_BGRA : 0u) |
+                      (vk_mtl_fmt_needs_no_gpu_opt(mtl_fmt) ? BS_ANVIL_TEX_USE_NO_GPU_OPT : 0u);
+    uint32_t geom_u = 0u;
 
     out->width        = w;
     out->height       = h;
@@ -304,26 +306,25 @@ void p_vk_image_layout_plan_usage(const bs_forge_frame_contract_v1_t *frame,
     out->depth        = 1u;
 
     if (is_rt && !bgra4_swiz && vk_mtl_fmt_supports_render_target(frame, mtl_fmt)) {
-        uf |= 2u | 1u;
+        decl_u |= BS_ANVIL_TEX_USE_RENDER_TARGET | BS_ANVIL_TEX_USE_SHADER_READ;
     } else {
-        uf |= 1u;
+        decl_u |= BS_ANVIL_TEX_USE_SHADER_READ;
         if (!bgra4_swiz && p->tiling != VK_WIRE_IMG_TILING_LINEAR && !is_bc &&
             (vku & VK_WIRE_IMG_USAGE_TRANSFER_DST) != 0u &&
             vk_mtl_fmt_supports_render_target(frame, mtl_fmt)) {
-            uf |= 2u;
+            decl_u |= BS_ANVIL_TEX_USE_RENDER_TARGET;
         }
     }
     if ((vku & VK_WIRE_IMG_USAGE_STORAGE) && sc <= 1u && vk_mtl_fmt_supports_shader_write(frame, mtl_fmt)) {
-        if (is_rt && !(vkf & VK_WIRE_IMG_CREATE_MUTABLE_FMT)) def_uf |= 4u;
-        else                                                  uf     |= 4u;
+        decl_u |= BS_ANVIL_TEX_USE_SHADER_WRITE;
     }
     if ((vkf & VK_WIRE_IMG_CREATE_MUTABLE_FMT) && vk_mtl_fmt_supports_pfv(mtl_fmt)) {
-        if (is_rt && !fmt_promo) def_uf |= 16u;
-        else                     uf     |= 16u;
+        decl_u |= BS_ANVIL_TEX_USE_FORMAT_VIEW;
     }
-    if (p->tiling == VK_WIRE_IMG_TILING_LINEAR && !(uf & 2u) && !(uf & 4u) && sc <= 1u &&
-        !vk_mtl_fmt_is_depth_stencil(mtl_fmt)) {
-        uf |= 8u;
+    if (p->tiling == VK_WIRE_IMG_TILING_LINEAR &&
+        !(decl_u & (BS_ANVIL_TEX_USE_RENDER_TARGET | BS_ANVIL_TEX_USE_SHADER_WRITE)) &&
+        sc <= 1u && !vk_mtl_fmt_is_depth_stencil(mtl_fmt)) {
+        decl_u |= BS_ANVIL_TEX_USE_SHARED;
     }
     if (p->image_type == VK_WIRE_IMG_TYPE_3D && sc <= 1u) {
         uint32_t depth = (p->reserved >> 8) & 0xFFFFu;
@@ -334,30 +335,51 @@ void p_vk_image_layout_plan_usage(const bs_forge_frame_contract_v1_t *frame,
         out->is_cube = 0u;
         out->is_3d   = 1u;
         out->depth   = (uint16_t)depth;
-        uf |= (3u << 8) | ((depth & 0xFFFFu) << 16);
+        geom_u |= (3u << 8) | ((depth & 0xFFFFu) << 16);
     } else if ((vkf & VK_WIRE_IMG_CREATE_CUBE_COMPAT) && out->width == out->height && sc <= 1u &&
                lays >= 6u && (lays % 6u) == 0u) {
-        uf |= (2u << 8);
-        if (lays > 6u) uf |= ((lays & 0xFFFFu) << 16);
+        geom_u |= (2u << 8);
+        if (lays > 6u) geom_u |= ((lays & 0xFFFFu) << 16);
     } else {
         out->is_cube = 0u;
-        if (lays > 1u) uf |= (1u << 8) | ((lays & 0xFFFFu) << 16);
+        if (lays > 1u) geom_u |= (1u << 8) | ((lays & 0xFFFFu) << 16);
     }
-    int is_ext              = ((vkf & VK_WIRE_IMG_CREATE_EXTERNAL) != 0u);
-    out->is_tier2_bc        = (is_bc && !is_ext && !is_rt && !(vku & VK_WIRE_IMG_USAGE_STORAGE)) ? 1u : 0u;
-    out->explicit_transient = (!is_ext && ((vku & VK_WIRE_IMG_USAGE_TRANSIENT_ATT) != 0u) && no_ext_rd) ? 1u : 0u;
-    int auto_memless        = !is_ext && (tbdr_opt != 0) && is_rt && !is_swapchain &&
-                              !vk_mtl_ycbcr_fmt_info(p->pixel_format, NULL) &&
-                              vk_mtl_fmt_supports_render_target(frame, mtl_fmt) &&
-                              !out->is_3d && !out->is_cube && p->tiling != VK_WIRE_IMG_TILING_LINEAR &&
-                              mips == 1u && out->array_layers == 1u && !(vku & VK_WIRE_IMG_USAGE_STORAGE);
-    int can_memless         = !out->is_3d && !out->is_cube && !(sc > 1u && vk_mtl_fmt_is_integer(mtl_fmt));
-    if (is_rt && can_memless && (out->explicit_transient || auto_memless)) {
-        uf = (uf & ~1u) | 32u;
-        out->is_memoryless = 1u;
+    int is_ext        = ((vkf & VK_WIRE_IMG_CREATE_EXTERNAL) != 0u);
+    out->is_tier2_bc  = (is_bc && !is_ext && !is_rt && !(vku & VK_WIRE_IMG_USAGE_STORAGE)) ? 1u : 0u;
+    int expl_trans    = (!is_ext && ((vku & VK_WIRE_IMG_USAGE_TRANSIENT_ATT) != 0u) && no_ext_rd) ? 1 : 0;
+    int can_memless   = !out->is_3d && !out->is_cube && !(sc > 1u && vk_mtl_fmt_is_integer(mtl_fmt));
+    int cand_memless  = !is_ext && (tbdr_opt != 0) && is_rt && !is_swapchain &&
+                        !vk_mtl_ycbcr_fmt_info(p->pixel_format, NULL) &&
+                        vk_mtl_fmt_supports_render_target(frame, mtl_fmt) &&
+                        p->tiling != VK_WIRE_IMG_TILING_LINEAR &&
+                        mips == 1u && out->array_layers == 1u && !(vku & VK_WIRE_IMG_USAGE_STORAGE);
+    uint32_t rflags = 0u;
+    if (is_rt)                                    rflags |= BS_ANVIL_TEX_REQ_IS_RT;
+    if (expl_trans)                               rflags |= BS_ANVIL_TEX_REQ_EXPLICIT_TRANSIENT;
+    if (no_ext_rd)                                rflags |= BS_ANVIL_TEX_REQ_NO_EXT_READ;
+    if (can_memless && (expl_trans || cand_memless)) rflags |= BS_ANVIL_TEX_REQ_MEMLESS_ELIGIBLE;
+    if (is_rt && !(vkf & VK_WIRE_IMG_CREATE_MUTABLE_FMT)) rflags |= BS_ANVIL_TEX_REQ_ALLOW_DEFER_WRITE;
+    if (is_rt && !fmt_promo)                      rflags |= BS_ANVIL_TEX_REQ_ALLOW_DEFER_PFV;
+    if ((decl_u & BS_ANVIL_TEX_USE_SHARED) != 0u) rflags |= BS_ANVIL_TEX_REQ_PIN_SHARED;
+    if (allow_lossy && !is_ext && !is_swapchain && !bgra4_swiz &&
+        !vk_mtl_fmt_is_depth_stencil(mtl_fmt) && !vk_mtl_ycbcr_fmt_info(p->pixel_format, NULL) &&
+        p->tiling != VK_WIRE_IMG_TILING_LINEAR) {
+        rflags |= BS_ANVIL_TEX_REQ_ALLOW_LOSSY;
     }
-    out->usage_flags = uf;
-    out->deferred_uf = def_uf;
+
+    const bs_forge_frame_tex_policy_v1_t *tp = tex_policy ? tex_policy : bs_forge_frame_get_tex_policy_v1();
+    bs_anvil_tex_usage_req_t req = {
+        .mtl_fmt = mtl_fmt, .declared_usage = decl_u, .req_flags = rflags,
+        .mips = mips, .layers = out->array_layers, .samples = sc,
+    };
+    bs_anvil_tex_usage_plan_t aplan = { decl_u, 0u, 0u };
+    if (tp && tp->plan_tex_usage) tp->plan_tex_usage(&req, &aplan);
+
+    out->usage_flags        = geom_u | (aplan.active_usage & BS_ANVIL_TEX_USE_MASK);
+    out->deferred_uf        = aplan.deferred_usage;
+    out->policy_flags       = aplan.policy_flags;
+    out->explicit_transient = ((aplan.policy_flags & BS_ANVIL_TEX_POL_EXPLICIT_TRANSIENT) != 0u) ? 1u : 0u;
+    out->is_memoryless      = ((aplan.active_usage & BS_ANVIL_TEX_USE_MEMORYLESS) != 0u) ? 1u : 0u;
 }
 
 uint32_t p_vk_image_layout_resolve_view_type(uint32_t sample_count, int is_3d, int is_cube,

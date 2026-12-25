@@ -881,7 +881,7 @@ void vk_mtl_sanitize_tex_desc(const bs_forge_frame_contract_v1_t *frame,
     else if (sc > 4u || sc == 3u)      sc = 4u;
     at->sample_count = sc;
 
-    uint32_t u_low    = at->usage_flags & 0xFFu;
+    uint32_t u_low    = at->usage_flags & (0xFFu | BS_CORE_TEX_USAGE_LOSSY);
     uint32_t tex_type = (at->usage_flags >> 8) & 0xFu;
     uint32_t layers   = (at->usage_flags >> 16) & 0xFFFFu;
 
@@ -954,6 +954,10 @@ void vk_mtl_sanitize_tex_desc(const bs_forge_frame_contract_v1_t *frame,
         if ((u_low & 2u) == 0u || mips > 1u || (u_low & (1u | 4u | 8u | 16u)) != 0u) {
             u_low &= ~32u;
         }
+    }
+    if ((u_low & (4u | 8u | 16u | 32u | BS_CORE_TEX_USAGE_SWIZZLE_BGRA | BS_CORE_TEX_USAGE_NO_GPU_OPT)) != 0u ||
+        vk_mtl_fmt_is_depth_stencil(pf)) {
+        u_low &= ~BS_CORE_TEX_USAGE_LOSSY;
     }
     if ((u_low & (1u | 2u | 4u | 16u)) == 0u) u_low |= 1u;
     at->usage_flags = u_low | (tex_type << 8) | (layers << 16);
