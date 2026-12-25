@@ -30,6 +30,7 @@ typedef const bs_vk_khronos_factory_v1_t *(*kh_get_factory_fn_t)(void);
 struct p_vk_khronos {
     p_vk_khronos_deps_t               d;
     bs_lock_t                         lock;
+    bs_lock_t                         session_lock; /* lock order: session_lock -> lock */
 
     uint8_t                          *owned_uma_base;
     uint32_t                          owned_uma_bytes;
@@ -37,6 +38,8 @@ struct p_vk_khronos {
     bs_os_dl_t                       *dl;
     const bs_vk_khronos_factory_v1_t *dl_factory;
     const bs_vk_khronos_factory_v1_t *injected_factory;
+    const bs_vk_khronos_factory_v1_t *session_fac;
+    void                             *session;
     bs_vk_borrowed_backend_v1_t       backend;
     uint32_t                          borrowed_client_seen;
 };
@@ -150,10 +153,26 @@ static uint32_t kh_be_is_windowed(void *ctx) {
 }
 
 static int kh_factory_valid(const bs_vk_khronos_factory_v1_t *fac) {
-    return (fac && fac->size >= (uint32_t)sizeof(*fac) &&
+    uint32_t min_sz = (uint32_t)(offsetof(bs_vk_khronos_factory_v1_t, create_host_surface) +
+                                 sizeof(fac->create_host_surface));
+    return (fac && fac->size >= min_sz &&
             fac->abi_version == BS_VK_BORROWED_ABI_V1 &&
             fac->get_instance_proc_addr && fac->create_borrowed_instance &&
             fac->create_host_surface) ? 1 : 0;
+}
+
+static int kh_factory_has_session(const bs_vk_khronos_factory_v1_t *fac) {
+    return (kh_factory_valid(fac) && fac->size >= (uint32_t)sizeof(*fac) &&
+            fac->create_borrowed_session && fac->destroy_borrowed_session &&
+            fac->create_session_instance) ? 1 : 0;
+}
+
+static void kh_reset_session_locked(p_vk_khronos_t *kh) {
+    if (kh->session && kh->session_fac && kh->session_fac->destroy_borrowed_session) {
+        kh->session_fac->destroy_borrowed_session(kh->session);
+    }
+    kh->session     = NULL;
+    kh->session_fac = NULL;
 }
 
 static const bs_vk_khronos_factory_v1_t *kh_try_load_path(p_vk_khronos_t *kh, const char *path) {
@@ -235,7 +254,21 @@ static int kh_bridge_create_instance(void *bridge_ctx, const void *vk_ci_or_null
     bs_vk_borrowed_backend_v1_t be = kh->backend;
     bs_lock_unlock(&kh->lock);
     if (!fac) return -3;
-    int rc = fac->create_borrowed_instance(&be, vk_ci_or_null, out_vk_instance);
+    int rc = -3;
+    if (kh_factory_has_session(fac)) {
+        bs_lock_lock(&kh->session_lock);
+        if (kh->session && kh->session_fac != fac) kh_reset_session_locked(kh);
+        if (!kh->session) {
+            kh->session = fac->create_borrowed_session(&be);
+            if (kh->session) kh->session_fac = fac;
+        }
+        void *sess = kh->session;
+        bs_lock_unlock(&kh->session_lock);
+        if (!sess) return -3;
+        rc = fac->create_session_instance(sess, vk_ci_or_null, out_vk_instance);
+    } else {
+        rc = fac->create_borrowed_instance(&be, vk_ci_or_null, out_vk_instance);
+    }
     if (rc == 0) {
         __atomic_store_n(&kh->borrowed_client_seen, 1u, __ATOMIC_RELEASE);
     }
@@ -257,8 +290,9 @@ p_vk_khronos_t *p_vk_khronos_create(const p_vk_khronos_deps_t *deps) {
     if (!deps || !deps->vk_svc || !deps->rpc) return NULL;
     p_vk_khronos_t *kh = (p_vk_khronos_t *)bs_mem_host_calloc(NULL, 1u, sizeof(*kh));
     if (!kh) return NULL;
-    kh->d        = *deps;
-    kh->lock     = (bs_lock_t)BS_LOCK_INIT;
+    kh->d            = *deps;
+    kh->lock         = (bs_lock_t)BS_LOCK_INIT;
+    kh->session_lock = (bs_lock_t)BS_LOCK_INIT;
     kh->backend  = (bs_vk_borrowed_backend_v1_t){
         (uint32_t)sizeof(bs_vk_borrowed_backend_v1_t), BS_VK_BORROWED_ABI_V1, kh,
         kh_be_get_uma_pool, kh_be_exec_op, kh_be_map_mem_uma, kh_be_map_buf_uma,
@@ -270,6 +304,9 @@ p_vk_khronos_t *p_vk_khronos_create(const p_vk_khronos_deps_t *deps) {
 
 void p_vk_khronos_destroy(p_vk_khronos_t *kh) {
     if (!kh) return;
+    bs_lock_lock(&kh->session_lock);
+    kh_reset_session_locked(kh);
+    bs_lock_unlock(&kh->session_lock);
     uint8_t *owned_uma = NULL;
     bs_os_dl_t *dl = NULL;
     bs_lock_lock(&kh->lock);
@@ -300,9 +337,13 @@ void p_vk_khronos_destroy(p_vk_khronos_t *kh) {
 void p_vk_khronos_set_factory(p_vk_khronos_t *kh, const void *factory_v1_or_null) {
     if (!kh) return;
     const bs_vk_khronos_factory_v1_t *fac = (const bs_vk_khronos_factory_v1_t *)factory_v1_or_null;
+    const bs_vk_khronos_factory_v1_t *next = kh_factory_valid(fac) ? fac : NULL;
+    bs_lock_lock(&kh->session_lock);
+    if (kh->session && kh->session_fac != next) kh_reset_session_locked(kh);
     bs_lock_lock(&kh->lock);
-    kh->injected_factory = kh_factory_valid(fac) ? fac : NULL;
+    kh->injected_factory = next;
     bs_lock_unlock(&kh->lock);
+    bs_lock_unlock(&kh->session_lock);
 }
 
 int p_vk_khronos_get_bridge(p_vk_khronos_t *kh, p_vk_khronos_bridge_v1_t *out_bridge) {
