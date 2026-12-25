@@ -130,8 +130,10 @@ typedef struct ps_sim_state {
     int32_t  cur_sc_y;
     uint32_t cur_sc_w;
     uint32_t cur_sc_h;
-    uint8_t  cur_sc_valid;
-    uint32_t fused_next_rem;
+    uint8_t             cur_sc_valid;
+    uint8_t             has_cur_hg;
+    uint32_t            fused_next_rem;
+    vk_gpso_scan_info_t cur_hg;
 } ps_sim_state_t;
 
 /* ============================================================================
@@ -279,13 +281,10 @@ static void ps_replay_binds(vk_pass_prescan_t *ps, const vk_pass_prescan_in_t *i
             }
             case VK_CMD_BIND_PIPE: {
                 const vk_cmd_bind_pipe_t *bp_cmd = (const vk_cmd_bind_pipe_t *)sh;
-                vk_gpso_info_t gi;
-                if (!bp_cmd->is_compute && p_vk_gfx_pipes_get_gpso_info(ps->d.pso, bp_cmd->pso_slot, &gi)) {
-                    uint32_t phys = gi.phys_slot;
-                    if (phys > 0u && (p_vk_gfx_pipes_phys_flags(ps->d.pso, phys) & VK_PSO_PHYS_FLAG_HAS_SPEC_UBO)) {
-                        p_vk_gfx_pipes_emit_gfx_spec_ubo(ps->d.pso, bp_cmd->pso_slot, phys);
-                        rc->touched_spec = 1;
-                    }
+                uint32_t phys = !bp_cmd->is_compute ? p_vk_gfx_pipes_get_phys_slot(ps->d.pso, bp_cmd->pso_slot) : 0u;
+                if (phys > 0u && (p_vk_gfx_pipes_phys_flags(ps->d.pso, phys) & VK_PSO_PHYS_FLAG_HAS_SPEC_UBO)) {
+                    p_vk_gfx_pipes_emit_gfx_spec_ubo(ps->d.pso, bp_cmd->pso_slot, phys);
+                    rc->touched_spec = 1;
                 }
                 break;
             }
@@ -323,7 +322,7 @@ static void ps_restore_replayed_binds(vk_pass_prescan_t *ps, const vk_pass_presc
     p_vk_descriptors_invalidate_active_bp(ps->d.desc);
 }
 
-static uint32_t ps_draw_id_hint(int has_hg, const vk_gpso_info_t *hg, uint32_t sim_pso, uint32_t sim_pflags) {
+static uint32_t ps_draw_id_hint(int has_hg, const vk_gpso_scan_info_t *hg, uint32_t sim_pso, uint32_t sim_pflags) {
     if (has_hg) {
         return hg->uses_draw_id ? BS_CORE_DRAW_IND_DRAW_ID_BIT : BS_CORE_DRAW_IND_NO_DRAW_ID_BIT;
     }
@@ -433,7 +432,7 @@ static void ps_dispatch_tess_indirect(vk_pass_prescan_t *ps, const vk_pass_presc
 
 static void ps_dispatch_indirect_count(vk_pass_prescan_t *ps, const vk_pass_prescan_in_t *in,
                                        const vk_cmd_hdr_t *sh, const ps_sim_state_t *sim,
-                                       int has_hg, const vk_gpso_info_t *hg, uint32_t sim_pflags,
+                                       int has_hg, const vk_gpso_scan_info_t *hg, uint32_t sim_pflags,
                                        int saw_non_ind_draw, ps_replay_ctx_t *rc,
                                        vk_pass_scan_result_t *out) {
     const vk_cmd_draw_indirect_count_t *ic = (const vk_cmd_draw_indirect_count_t *)sh;
@@ -527,7 +526,7 @@ static void ps_dispatch_indirect_count(vk_pass_prescan_t *ps, const vk_pass_pres
 
 static void ps_dispatch_indirect_raw(vk_pass_prescan_t *ps, const vk_pass_prescan_in_t *in,
                                      const vk_cmd_hdr_t *sh, const ps_sim_state_t *sim,
-                                     int has_hg, const vk_gpso_info_t *hg, uint32_t sim_pflags,
+                                     int has_hg, const vk_gpso_scan_info_t *hg, uint32_t sim_pflags,
                                      int saw_non_ind_draw, ps_replay_ctx_t *rc,
                                      uint32_t *io_prepassed) {
     const vk_cmd_draw_indexed_indirect_t *ic = (const vk_cmd_draw_indexed_indirect_t *)sh;
@@ -910,6 +909,8 @@ static void ps_init_scan_state(vk_pass_prescan_t *ps, const vk_pass_prescan_in_t
 
     sim->pso       = g->cur_pso_slot;
     sim->vgpso     = g->cur_vgpso_id;
+    sim->has_cur_hg = (sim->vgpso != 0u)
+        ? (uint8_t)p_vk_gfx_pipes_get_scan_info(ps->d.pso, sim->vgpso, &sim->cur_hg) : 0u;
     sim->prim_type = g->cur_prim_type;
     sim->vk_topo   = g->cur_vk_topo;
     sim->is_tess    = g->cur_is_tess;
@@ -1001,12 +1002,9 @@ static void ps_record_pre_bind(vk_pass_prescan_t *ps, const vk_cmd_hdr_t *sh,
         (void)ps_push_pre_bind(ps, rc, sh);
     } else if (sh->op == VK_CMD_BIND_PIPE) {
         const vk_cmd_bind_pipe_t *bp_cmd = (const vk_cmd_bind_pipe_t *)sh;
-        vk_gpso_info_t bp_hg;
-        if (!bp_cmd->is_compute && p_vk_gfx_pipes_get_gpso_info(ps->d.pso, bp_cmd->pso_slot, &bp_hg)) {
-            uint32_t phys = bp_hg.phys_slot;
-            if (phys > 0u && (p_vk_gfx_pipes_phys_flags(ps->d.pso, phys) & VK_PSO_PHYS_FLAG_HAS_SPEC_UBO)) {
-                (void)ps_push_pre_bind(ps, rc, sh);
-            }
+        uint32_t phys = !bp_cmd->is_compute ? p_vk_gfx_pipes_get_phys_slot(ps->d.pso, bp_cmd->pso_slot) : 0u;
+        if (phys > 0u && (p_vk_gfx_pipes_phys_flags(ps->d.pso, phys) & VK_PSO_PHYS_FLAG_HAS_SPEC_UBO)) {
+            (void)ps_push_pre_bind(ps, rc, sh);
         }
     }
 }
@@ -1049,9 +1047,12 @@ static void ps_apply_bind_pipe(const vk_pass_prescan_t *ps, const vk_cmd_bind_pi
                                int in_first_pass, int in_sub_pass, uint32_t vw, uint32_t vh,
                                ps_sim_state_t *sim, vk_pass_scan_result_t *out) {
     if (bp_cmd->is_compute) return;
-    vk_gpso_info_t hg;
-    if (!p_vk_gfx_pipes_get_gpso_info(ps->d.pso, bp_cmd->pso_slot, &hg)) {
-        if (in_sub_pass) { sim->dtest = 1u; sim->dwrite = 1u; sim->dbounds = 1u; sim->cur_sc_valid = 0u; }
+    vk_gpso_scan_info_t hg;
+    if (!p_vk_gfx_pipes_get_scan_info(ps->d.pso, bp_cmd->pso_slot, &hg)) {
+        if (in_sub_pass) {
+            sim->dtest = 1u; sim->dwrite = 1u; sim->dbounds = 1u; sim->cur_sc_valid = 0u;
+            sim->vgpso = bp_cmd->pso_slot; sim->has_cur_hg = 0u;
+        }
         return;
     }
     sim->pso       = hg.phys_slot ? hg.phys_slot : 0xFFFFu;
@@ -1072,38 +1073,40 @@ static void ps_apply_bind_pipe(const vk_pass_prescan_t *ps, const vk_cmd_bind_pi
     sim->line_raster_mode   = hg.line_raster_mode;
     sim->sample_locs_enable = hg.sample_locs_enable;
     if (in_sub_pass) {
-        sim->vgpso = bp_cmd->pso_slot;
+        sim->vgpso      = bp_cmd->pso_slot;
+        sim->cur_hg     = hg;
+        sim->has_cur_hg = 1u;
         if (!(hg.dyn_state_mask & VK_WIRE_DYN_DEPTH_COMPARE_OP)) sim->dop = hg.depth_op;
         if (in_first_pass && !out->saw_any_draw) out->dcopy_vgpso = bp_cmd->pso_slot;
     }
     if (hg.has_static_vp) {
         uint32_t vp_neg = 0u;
-        vk_normalize_viewport_y(hg.vps[0].y, hg.vps[0].h, NULL, NULL, &vp_neg);
+        vk_normalize_viewport_y(hg.vp0.y, hg.vp0.h, NULL, NULL, &vp_neg);
         sim->vp_neg  = (uint8_t)vp_neg;
         sim->vp_full = (hg.vp_count <= 1u) &&
-                       vk_viewport_covers_extent(hg.vps[0].x, hg.vps[0].y, hg.vps[0].w, hg.vps[0].h, vw, vh);
+                       vk_viewport_covers_extent(hg.vp0.x, hg.vp0.y, hg.vp0.w, hg.vp0.h, vw, vh);
         if (in_sub_pass && in_first_pass && !out->saw_any_draw) {
-            out->dcopy_vp_x = hg.vps[0].x; out->dcopy_vp_y = hg.vps[0].y;
-            out->dcopy_vp_w = hg.vps[0].w; out->dcopy_vp_h = hg.vps[0].h;
+            out->dcopy_vp_x = hg.vp0.x; out->dcopy_vp_y = hg.vp0.y;
+            out->dcopy_vp_w = hg.vp0.w; out->dcopy_vp_h = hg.vp0.h;
         }
     } else if (hg.vp_count > 1u) {
         sim->vp_full = 0;
     }
     if (hg.has_static_sc) {
-        sim->sc_full = (hg.sc_count <= 1u && hg.scs[0].x == 0u && hg.scs[0].y == 0u &&
-                        hg.scs[0].w >= vw && hg.scs[0].h >= vh);
+        sim->sc_full = (hg.sc_count <= 1u && hg.sc0.x == 0u && hg.sc0.y == 0u &&
+                        hg.sc0.w >= vw && hg.sc0.h >= vh);
         if (hg.sc_count <= 1u) {
             sim->cur_sc_valid = 1u;
-            sim->cur_sc_x     = (int32_t)hg.scs[0].x;
-            sim->cur_sc_y     = (int32_t)hg.scs[0].y;
-            sim->cur_sc_w     = hg.scs[0].w;
-            sim->cur_sc_h     = hg.scs[0].h;
+            sim->cur_sc_x     = (int32_t)hg.sc0.x;
+            sim->cur_sc_y     = (int32_t)hg.sc0.y;
+            sim->cur_sc_w     = hg.sc0.w;
+            sim->cur_sc_h     = hg.sc0.h;
         } else {
             sim->cur_sc_valid = 0u;
         }
         if (in_sub_pass && in_first_pass && !out->saw_any_draw) {
-            out->dcopy_sc_x = (int32_t)hg.scs[0].x; out->dcopy_sc_y = (int32_t)hg.scs[0].y;
-            out->dcopy_sc_w = hg.scs[0].w; out->dcopy_sc_h = hg.scs[0].h;
+            out->dcopy_sc_x = (int32_t)hg.sc0.x; out->dcopy_sc_y = (int32_t)hg.sc0.y;
+            out->dcopy_sc_w = hg.sc0.w; out->dcopy_sc_h = hg.sc0.h;
         }
     } else if (hg.sc_count > 1u) {
         sim->sc_full      = 0;
@@ -1205,7 +1208,7 @@ static void ps_apply_scissor(const vk_cmd_scissor_t *sc_cmd, int in_first_pass,
 
 static void ps_check_first_draw_fullscreen(const vk_pass_prescan_in_t *in, const vk_cmd_hdr_t *sh,
                                            const ps_sim_state_t *sim, int has_hg,
-                                           const vk_gpso_info_t *hg, uint32_t pflags,
+                                           const vk_gpso_scan_info_t *hg, uint32_t pflags,
                                            vk_pass_scan_result_t *out) {
     int stencil_cannot_reject = (in->c->depth_slot == 0u || !sim->stencil);
     if (!stencil_cannot_reject || !sim->vp_full || !sim->sc_full) return;
@@ -1254,11 +1257,11 @@ static void ps_apply_draw_cmd(vk_pass_prescan_t *ps, const vk_pass_prescan_in_t 
         }
     }
 
-    vk_gpso_info_t hg_cur_val;
-    int has_hg_cur = p_vk_gfx_pipes_get_gpso_info(ps->d.pso, sim->vgpso, &hg_cur_val);
+    int has_hg_cur = (int)sim->has_cur_hg;
+    const vk_gpso_scan_info_t *hg_cur_ptr = &sim->cur_hg;
     uint32_t sim_pflags = p_vk_gfx_pipes_phys_flags(ps->d.pso, sim->pso);
     if (in_first_pass && !out->saw_any_draw) {
-        ps_check_first_draw_fullscreen(in, sh, sim, has_hg_cur, &hg_cur_val, sim_pflags, out);
+        ps_check_first_draw_fullscreen(in, sh, sim, has_hg_cur, hg_cur_ptr, sim_pflags, out);
     }
     if (in_first_pass) {
         out->saw_any_draw = 1;
@@ -1267,7 +1270,7 @@ static void ps_apply_draw_cmd(vk_pass_prescan_t *ps, const vk_pass_prescan_in_t 
         out->pass_bres_mask |= (sim->line_raster_mode == 2u) ? 1u : 2u;
         if (sim->sample_locs_enable) out->pass_has_sample_locs = 1u;
         out->pass_used_set_mask = has_hg_cur
-            ? (out->pass_used_set_mask | (uint32_t)hg_cur_val.used_set_mask) : 0xFFu;
+            ? (out->pass_used_set_mask | (uint32_t)hg_cur_ptr->used_set_mask) : 0xFFu;
         if (sh->op == VK_CMD_DRAW || sh->op == VK_CMD_DRAW_INDEXED) {
             *saw_non_ind_draw = 1;
         } else {
@@ -1311,11 +1314,11 @@ static void ps_apply_draw_cmd(vk_pass_prescan_t *ps, const vk_pass_prescan_in_t 
     } else if ((sh->op == VK_CMD_DRAW_INDIRECT_COUNT || sh->op == VK_CMD_DRAW_INDEXED_INDIRECT_COUNT ||
                 sh->op == VK_CMD_DRAW_MESH_TASKS_INDIRECT_COUNT) &&
                ps->pass_ind_cnt < VK_PS_MAX_IND_OFFS) {
-        ps_dispatch_indirect_count(ps, in, sh, sim, has_hg_cur, &hg_cur_val, sim_pflags,
+        ps_dispatch_indirect_count(ps, in, sh, sim, has_hg_cur, hg_cur_ptr, sim_pflags,
                                    *saw_non_ind_draw, rc, out);
     } else if (!in->mrt_sup_valid && !sim->saw_ind_barrier &&
                (sh->op == VK_CMD_DRAW_INDIRECT || sh->op == VK_CMD_DRAW_INDEXED_INDIRECT)) {
-        ps_dispatch_indirect_raw(ps, in, sh, sim, has_hg_cur, &hg_cur_val, sim_pflags,
+        ps_dispatch_indirect_raw(ps, in, sh, sim, has_hg_cur, hg_cur_ptr, sim_pflags,
                                  *saw_non_ind_draw, rc, &out->pass_ind_prepassed);
     }
 }
