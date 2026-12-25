@@ -177,6 +177,44 @@ typedef struct vk_gpso_info {
     bs_core_sample_pos_t sample_locs[8];
 } vk_gpso_info_t;
 
+typedef struct vk_gpso_scan_info {
+    uint64_t     dyn_state_mask;
+    uint32_t     phys_slot;
+    uint32_t     vtx_attr_bind_mask;
+    bs_core_viewport_t vp0;
+    bs_core_scissor_t  sc0;
+    uint8_t      prim_type;
+    uint8_t      vk_topo;
+    uint8_t      is_tess;
+    uint8_t      patch_cp;
+    uint8_t      tess_obj_z;
+    uint8_t      is_mesh;
+    uint8_t      raster_discard;
+    uint8_t      has_stencil;
+    uint8_t      stencil_writes;
+    uint8_t      depth_test;
+    uint8_t      depth_write;
+    uint8_t      depth_op;
+    uint8_t      depth_bounds_en;
+    uint8_t      depth_bias_en;
+    uint8_t      has_static_depth_bias;
+    uint8_t      prim_restart_enable;
+    uint8_t      line_raster_mode;
+    uint8_t      sample_locs_enable;
+    uint8_t      has_static_vp;
+    uint8_t      has_static_sc;
+    uint8_t      vp_count;
+    uint8_t      sc_count;
+    uint8_t      opaque_full;
+    uint8_t      opaque_all_atts;
+    uint8_t      fs_has_discard;
+    uint8_t      vs_ndc_passthrough;
+    uint8_t      has_side_effects;
+    uint8_t      used_set_mask;
+    uint8_t      uses_draw_id;
+    uint8_t      is_depth_rect_copy;
+} vk_gpso_scan_info_t;
+
 p_vk_gfx_pipes_t *p_vk_gfx_pipes_create(const p_vk_gfx_pipes_deps_t *deps);
 void          p_vk_gfx_pipes_destroy(p_vk_gfx_pipes_t *m);
 
@@ -194,6 +232,8 @@ void     p_vk_gfx_pipes_ensure_gpso(p_vk_gfx_pipes_t *m, uint32_t vgpso_id, uint
 void     p_vk_gfx_pipes_ensure_cpso(p_vk_gfx_pipes_t *m, uint32_t vcpso_id,
                                 uint32_t *out_slot, uint32_t *out_gen, uint32_t *out_mod_id);
 int      p_vk_gfx_pipes_get_gpso_info(const p_vk_gfx_pipes_t *m, uint32_t vgpso_id, vk_gpso_info_t *out_info);
+int      p_vk_gfx_pipes_get_scan_info(const p_vk_gfx_pipes_t *m, uint32_t vgpso_id, vk_gpso_scan_info_t *out_info);
+uint32_t p_vk_gfx_pipes_get_phys_slot(const p_vk_gfx_pipes_t *m, uint32_t vgpso_id);
 int      p_vk_gfx_pipes_gpso_has_template(const p_vk_gfx_pipes_t *m, uint32_t vgpso_or_phys);
 int      p_vk_gfx_pipes_get_cpso_wg(const p_vk_gfx_pipes_t *m, uint32_t vcpso_id, uint32_t out_wg[3]);
 int      p_vk_gfx_pipes_cpso_has_dispatch_base(const p_vk_gfx_pipes_t *m, uint32_t vcpso_id);

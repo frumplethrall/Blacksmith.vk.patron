@@ -1506,6 +1506,64 @@ int p_vk_gfx_pipes_get_gpso_info(const p_vk_gfx_pipes_t *m, uint32_t vgpso_id, v
     return 1;
 }
 
+uint32_t p_vk_gfx_pipes_get_phys_slot(const p_vk_gfx_pipes_t *m, uint32_t vgpso_id) {
+    if (!m || !m->host_gpsos || vgpso_id == 0u || vgpso_id >= m->gpso_cap) return 0u;
+    const vk_host_gpso_t *hg = &m->host_gpsos[vgpso_id];
+    return hg->valid ? hg->phys_slot : 0u;
+}
+
+int p_vk_gfx_pipes_get_scan_info(const p_vk_gfx_pipes_t *m, uint32_t vgpso_id, vk_gpso_scan_info_t *out) {
+    if (!m || !m->host_gpsos || vgpso_id == 0u || vgpso_id >= m->gpso_cap) return 0;
+    const vk_host_gpso_t *hg = &m->host_gpsos[vgpso_id];
+    if (!hg->valid) return 0;
+    if (!out) return 1;
+    uint32_t bmask = 0u;
+    for (uint32_t ai = 0u; ai < hg->tpl.vk_vtx.attr_count && ai < 16u; ai++) {
+        uint32_t b = hg->tpl.vk_vtx.attrs[ai].binding;
+        if (b < 32u) bmask |= (1u << b);
+    }
+    *out = (vk_gpso_scan_info_t){
+        .dyn_state_mask        = hg->dyn_state_mask,
+        .phys_slot             = hg->phys_slot,
+        .vtx_attr_bind_mask    = bmask,
+        .vp0                   = hg->vps[0],
+        .sc0                   = hg->scs[0],
+        .prim_type             = (uint8_t)hg->prim_type,
+        .vk_topo               = hg->vk_topo,
+        .is_tess               = hg->is_tess,
+        .patch_cp              = hg->patch_cp,
+        .tess_obj_z            = hg->tess_obj_z,
+        .is_mesh               = hg->is_mesh,
+        .raster_discard        = hg->raster_discard,
+        .has_stencil           = hg->has_stencil,
+        .stencil_writes        = (hg->has_stencil &&
+                                  (hg->stencil_ds_desc.front.write_mask != 0u ||
+                                   hg->stencil_ds_desc.back.write_mask != 0u)) ? 1u : 0u,
+        .depth_test            = hg->depth_test,
+        .depth_write           = hg->depth_write,
+        .depth_op              = hg->depth_op,
+        .depth_bounds_en       = hg->depth_bounds_en,
+        .depth_bias_en         = hg->depth_bias_en,
+        .has_static_depth_bias = hg->has_static_depth_bias,
+        .prim_restart_enable   = hg->prim_restart_enable,
+        .line_raster_mode      = hg->line_raster_mode,
+        .sample_locs_enable    = hg->sample_locs_enable,
+        .has_static_vp         = hg->has_static_vp,
+        .has_static_sc         = hg->has_static_sc,
+        .vp_count              = (uint8_t)hg->vp_count,
+        .sc_count              = (uint8_t)hg->sc_count,
+        .opaque_full           = hg->opaque_full,
+        .opaque_all_atts       = hg->opaque_all_atts,
+        .fs_has_discard        = hg->fs_has_discard,
+        .vs_ndc_passthrough    = hg->vs_ndc_passthrough,
+        .has_side_effects      = hg->has_side_effects,
+        .used_set_mask         = hg->used_set_mask,
+        .uses_draw_id          = hg->uses_draw_id,
+        .is_depth_rect_copy    = hg->is_depth_rect_copy,
+    };
+    return 1;
+}
+
 static const vk_pipe_compile_job_t *pso_lookup_base_job(const p_vk_gfx_pipes_t *m, uint32_t base_slot) {
     if (!m || base_slot < VK_INT_PSO_BASE || base_slot > VK_INT_PSO_MAX) return NULL;
     uint32_t oid = p_vk_slot_lru_owner(m->lru, base_slot);
