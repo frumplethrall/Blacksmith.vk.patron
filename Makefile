@@ -12,7 +12,7 @@ include $(subst $(_BS_SP),\$(_BS_SP),$(BLACKSMITH_SDK))/share/blacksmith-sdk.mk
 
 PATRON_NAME     := vk
 PATRON_TITLE    := Blacksmith Vulkan 1.4 Patron
-PATRON_VERSION  := 0.2.3.1
+PATRON_VERSION  := 0.2.3.2
 PATRON_PROVIDES := driver.vk,guest.rpc.vk
 PATRON_REQUIRES :=
 
