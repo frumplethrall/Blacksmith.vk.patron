@@ -337,7 +337,7 @@ void vk_desc_layout_create_dsl(vk_desc_layout_t *l, const uint8_t *raw, uint32_t
     if (!dl_ensure_dsl(l, hdr->dsl_id)) return;
     vk_host_dsl_t *dsl = &l->host_dsls[hdr->dsl_id];
     uint32_t keep_refs = (dsl->valid && dsl->ref_count > 0u) ? dsl->ref_count : 1u;
-    if (dsl->valid && (dsl->flags & 8u) != 0u && l->bindless_dsl_cnt > 0u) l->bindless_dsl_cnt--;
+    if (dsl->valid && (dsl->flags & (8u | 64u)) != 0u && l->bindless_dsl_cnt > 0u) l->bindless_dsl_cnt--;
     bs_mem_host_free(NULL, dsl->decls);
     bs_mem_host_free(NULL, dsl->imms);
     bs_mem_zero(NULL, dsl, sizeof(*dsl));
@@ -414,7 +414,7 @@ void vk_desc_layout_create_dsl(vk_desc_layout_t *l, const uint8_t *raw, uint32_t
             }
         }
     }
-    if ((dsl->flags & 8u) != 0u) l->bindless_dsl_cnt++;
+    if ((dsl->flags & (8u | 64u)) != 0u) l->bindless_dsl_cnt++;
     if (__builtin_expect(l->on_dsl_bindless_log != NULL && (dsl->flags & 8u) != 0u, 0)) {
         dsl_log_bindless(l, hdr->dsl_id, dsl);
     }
@@ -433,7 +433,7 @@ void vk_desc_layout_dsl_release(vk_desc_layout_t *l, uint32_t dsl_id) {
         dsl->ref_count--;
         return;
     }
-    if ((dsl->flags & 8u) != 0u && l->bindless_dsl_cnt > 0u) l->bindless_dsl_cnt--;
+    if ((dsl->flags & (8u | 64u)) != 0u && l->bindless_dsl_cnt > 0u) l->bindless_dsl_cnt--;
     bs_mem_host_free(NULL, dsl->decls);
     bs_mem_host_free(NULL, dsl->imms);
     bs_mem_zero(NULL, dsl, sizeof(*dsl));

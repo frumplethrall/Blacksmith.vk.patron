@@ -1714,6 +1714,7 @@ void p_vk_descriptors_vol_mark_written(p_vk_descriptors_t *m) {
 
 int p_vk_descriptors_ds_is_valid(const p_vk_descriptors_t *m, uint32_t ds_id)    { return desc_valid_ds(m, ds_id) ? 1 : 0; }
 int p_vk_descriptors_ds_is_bindless(const p_vk_descriptors_t *m, uint32_t ds_id) {
+    if (!m || !vk_desc_layout_has_any_bindless(m->layouts)) return 0;
     const vk_host_ds_t *ds = desc_valid_ds(m, ds_id);
     return ds ? (vk_desc_layout_dsl_is_bindless(m->layouts, ds->dsl_id) ||
                  vk_desc_layout_dsl_has_ind_table(m->layouts, ds->dsl_id)) : 0;
@@ -1729,8 +1730,10 @@ int p_vk_descriptors_ds_uses_tex(const p_vk_descriptors_t *m, uint32_t ds_id, ui
     if (ds_id == 0xFFFFFFFFu) return 1;
     const vk_host_ds_t *hds = desc_valid_ds(m, ds_id);
     if (!hds) return 0;
-    if (vk_desc_layout_dsl_is_bindless(m->layouts, hds->dsl_id) ||
-        vk_desc_layout_dsl_has_ind_table(m->layouts, hds->dsl_id)) return 1;
+    if (vk_desc_layout_has_any_bindless(m->layouts) &&
+        (vk_desc_layout_dsl_is_bindless(m->layouts, hds->dsl_id) ||
+         vk_desc_layout_dsl_has_ind_table(m->layouts, hds->dsl_id))) return 1;
+    if (!hds->has_tex) return 0;
     for (uint32_t i = 0u; i < hds->bind_cnt; i++) {
         if (vk_dt_is_texture(hds->binds[i].desc_type) && p_vk_images_same_image(m->deps.tex, hds->binds[i].slot, log_slot)) return 1;
     }
@@ -1794,6 +1797,16 @@ int p_vk_descriptors_ds_for_each_binding(const p_vk_descriptors_t *m, uint32_t d
             int rc = cb(&ds->binds[bi], user_ctx);
             if (rc != 0) return rc;
         }
+    }
+    return 0;
+}
+int p_vk_descriptors_ds_for_each_tex_binding(const p_vk_descriptors_t *m, uint32_t ds_id, vk_desc_bind_iter_fn cb, void *user_ctx) {
+    const vk_host_ds_t *ds = desc_valid_ds(m, ds_id);
+    if (!ds || !ds->has_tex || !cb) return 0;
+    for (uint32_t bi = 0u; bi < ds->bind_cnt; bi++) {
+        if (!vk_dt_is_texture(ds->binds[bi].desc_type)) continue;
+        int rc = cb(&ds->binds[bi], user_ctx);
+        if (rc != 0) return rc;
     }
     return 0;
 }

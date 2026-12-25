@@ -213,6 +213,8 @@ int p_vk_descriptors_resolve_ubo(const p_vk_descriptors_t *m, const uint32_t *ds
                             uint32_t *out_vbuf, uint64_t *out_byte_off);
 int p_vk_descriptors_ds_for_each_binding(const p_vk_descriptors_t *m, uint32_t ds_id,
                                     vk_desc_bind_iter_fn cb, void *user_ctx);
+int p_vk_descriptors_ds_for_each_tex_binding(const p_vk_descriptors_t *m, uint32_t ds_id,
+                                        vk_desc_bind_iter_fn cb, void *user_ctx);
 
 /* Async boot executors for bindless map, BDA pointer table, and descriptor heap */
 int p_vk_descriptors_boot_bindless_gpu(p_vk_descriptors_t *m);
