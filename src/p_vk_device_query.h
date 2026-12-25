@@ -29,6 +29,7 @@ typedef struct p_vk_images         p_vk_images_t;
 typedef struct p_vk_shader_sched        p_vk_shader_sched_t;
 typedef struct p_vk_renderpass          p_vk_renderpass_t;
 typedef struct p_vk_descriptors        p_vk_descriptors_t;
+typedef struct p_vk_gfx_pipes          p_vk_gfx_pipes_t;
 typedef struct p_vk_rt_pipes     p_vk_rt_pipes_t;
 
 typedef struct vk_device_query vk_device_query_t;
@@ -44,6 +45,7 @@ typedef struct vk_device_query_deps {
     p_vk_shader_sched_t          *comp;
     p_vk_renderpass_t            *rp;
     p_vk_descriptors_t          *desc;
+    p_vk_gfx_pipes_t            *pso;
     p_vk_rt_pipes_t       *rt_mgr;
     uint32_t                core_caps_flags;
     uint64_t                uma_total_bytes;

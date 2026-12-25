@@ -181,6 +181,8 @@ p_vk_gfx_pipes_t *p_vk_gfx_pipes_create(const p_vk_gfx_pipes_deps_t *deps);
 void          p_vk_gfx_pipes_destroy(p_vk_gfx_pipes_t *m);
 
 /* Pipeline creation & destruction */
+uint32_t p_vk_gfx_pipes_alloc_gpso_id(p_vk_gfx_pipes_t *m);
+uint32_t p_vk_gfx_pipes_alloc_cpso_id(p_vk_gfx_pipes_t *m);
 void p_vk_gfx_pipes_create_gpso(p_vk_gfx_pipes_t *m, uint32_t vgpso_id, uint32_t fence_slot,
                             const vk_wire_gfx_pipe_desc_t *d, uint32_t desc_bytes);
 void p_vk_gfx_pipes_create_cpso(p_vk_gfx_pipes_t *m, const vk_create_compute_pipe_pkt_t *p);

@@ -12,6 +12,7 @@
 #include "p_vk_renderpass.h"
 #include "p_vk_descriptors.h"
 #include "p_vk_internal.h"
+#include "p_vk_id_pool.h"
 #include "p_vk_kit_pipe.h"
 #include "p_vk_abi_maps.h"
 #include "bs_nibbler.h"
@@ -151,6 +152,7 @@ struct p_vk_gfx_pipes {
 
     /* Graphics PSO LRU & content-addressed physical slot sharing */
     vk_host_gpso_t *host_gpsos;
+    vk_id_pool_t   *gpso_pool;
     uint32_t        gpso_cap;
     p_vk_slot_lru_t  *lru;
 
@@ -252,21 +254,29 @@ static void pso_hash_vs_stage_key(const vk_pipe_compile_job_t *job, uint64_t vs_
 
 #define VK_GPSO_INIT_CAP 256u
 
+static int gpso_grow(uint32_t old_cap, uint32_t new_cap, void *ctx) {
+    p_vk_gfx_pipes_t *m = (p_vk_gfx_pipes_t *)ctx;
+    if (!m || new_cap <= old_cap || new_cap > VK_MAX_HOST_GPSO) return 0;
+    if (m->host_gpsos && new_cap <= m->gpso_cap) return 1;
+    uint32_t copy_n = (m->gpso_cap < new_cap) ? m->gpso_cap : new_cap;
+    vk_host_gpso_t *ng = (vk_host_gpso_t *)bs_mem_host_calloc(m->mem, new_cap, sizeof(vk_host_gpso_t));
+    if (!ng) return 0;
+    if (m->host_gpsos && copy_n > 0u) {
+        bs_mem_copy(m->mem, ng, (uint64_t)new_cap * sizeof(vk_host_gpso_t),
+                    m->host_gpsos, (uint64_t)copy_n * sizeof(vk_host_gpso_t));
+        bs_mem_host_free(m->mem, m->host_gpsos);
+    }
+    m->host_gpsos = ng;
+    m->gpso_cap   = new_cap;
+    return 1;
+}
+
 static int gpso_ensure(p_vk_gfx_pipes_t *m, uint32_t vgpso_id) {
     if (!m || vgpso_id == 0u || vgpso_id >= VK_MAX_HOST_GPSO) return 0;
     if (vgpso_id < m->gpso_cap && m->host_gpsos) return 1;
     uint32_t nc = m->gpso_cap ? m->gpso_cap : VK_GPSO_INIT_CAP;
     while (nc <= vgpso_id) nc = (nc <= VK_MAX_HOST_GPSO / 2u) ? (nc * 2u) : VK_MAX_HOST_GPSO;
-    vk_host_gpso_t *ng = (vk_host_gpso_t *)bs_mem_host_calloc(m->mem, nc, sizeof(vk_host_gpso_t));
-    if (!ng) return 0;
-    if (m->host_gpsos && m->gpso_cap > 0u) {
-        bs_mem_copy(m->mem, ng, (uint64_t)nc * sizeof(vk_host_gpso_t),
-                    m->host_gpsos, (uint64_t)m->gpso_cap * sizeof(vk_host_gpso_t));
-        bs_mem_host_free(m->mem, m->host_gpsos);
-    }
-    m->host_gpsos = ng;
-    m->gpso_cap   = nc;
-    return 1;
+    return gpso_grow(m->gpso_cap, nc, m);
 }
 
 static int pso_ensure_phys_meta(p_vk_gfx_pipes_t *m, uint32_t slot) {
@@ -309,8 +319,11 @@ p_vk_gfx_pipes_t *p_vk_gfx_pipes_create(const p_vk_gfx_pipes_deps_t *deps) {
     m->cpso       = p_vk_comp_pipes_create(&cpdeps);
     m->gpso_cap   = (VK_GPSO_INIT_CAP < VK_MAX_HOST_GPSO) ? VK_GPSO_INIT_CAP : VK_MAX_HOST_GPSO;
     m->host_gpsos = (vk_host_gpso_t *)bs_mem_host_calloc(mem, m->gpso_cap, sizeof(vk_host_gpso_t));
+    vk_id_pool_cfg_t gcfg = { 1u, m->gpso_cap, VK_MAX_HOST_GPSO, 0u, 0u };
+    m->gpso_pool  = vk_id_pool_create(&gcfg);
     m->lru        = p_vk_slot_lru_create(VK_INT_PSO_BASE, VK_INT_PSO_MAX);
-    if (!m->cache || !m->cpso || !m->host_gpsos || !m->lru) {
+    if (!m->cache || !m->cpso || !m->host_gpsos || !m->gpso_pool || !m->lru) {
+        vk_id_pool_destroy(m->gpso_pool);
         p_vk_slot_lru_destroy(m->lru);
         p_vk_util_pipes_destroy(m->cache);
         p_vk_comp_pipes_destroy(m->cpso);
@@ -332,6 +345,7 @@ void p_vk_gfx_pipes_destroy(p_vk_gfx_pipes_t *m) {
     bs_mem_t *mem = m->mem;
     p_vk_slot_lru_for_each_allocated(m->lru, gpso_destroy_slot_cb, m);
     p_vk_slot_lru_destroy(m->lru);
+    vk_id_pool_destroy(m->gpso_pool);
     p_vk_util_pipes_destroy(m->cache);
     p_vk_comp_pipes_destroy(m->cpso);
     bs_mem_host_free(mem, m->mrt_hash);
@@ -456,6 +470,18 @@ void p_vk_gfx_pipes_get_spec_stats(const p_vk_gfx_pipes_t *m, uint32_t *out_vs, 
 
 /* ---------------- Compute PSO Delegation ---------------- */
 
+uint32_t p_vk_gfx_pipes_alloc_gpso_id(p_vk_gfx_pipes_t *m) {
+    if (!m || !m->gpso_pool) return 0u;
+    uint32_t id = vk_id_pool_alloc(m->gpso_pool, gpso_grow, m);
+    if (id == 0u || !m->host_gpsos || id >= m->gpso_cap) return 0u;
+    bs_mem_zero(m->mem, &m->host_gpsos[id], sizeof(m->host_gpsos[id]));
+    return id;
+}
+
+uint32_t p_vk_gfx_pipes_alloc_cpso_id(p_vk_gfx_pipes_t *m) {
+    return m ? p_vk_comp_pipes_alloc_id(m->cpso) : 0u;
+}
+
 void p_vk_gfx_pipes_create_cpso(p_vk_gfx_pipes_t *m, const vk_create_compute_pipe_pkt_t *p) {
     if (m) p_vk_comp_pipes_create_cpso(m->cpso, p);
 }
@@ -494,6 +520,11 @@ static void pso_hash_fs_stage_key(const vk_pipe_compile_job_t *job, uint64_t fs_
     bs_hash128_u64(&lo, &hi, ((uint64_t)job->sample_mask_kill) | ((uint64_t)job->multiview << 32) |
                              ((uint64_t)vk_fs_compile_flags(job->pso_flags, job->sample_mask_kill) << 40));
     bs_hash128_u64(&lo, &hi, vk_pack_fs_logic_key(job->logic_op_enable, job->logic_op, depth_only, job->color_format, job->extra_color_count, job->extra_color_formats));
+    if (job->has_subpass_fusion) {
+        bs_hash128_u64(&lo, &hi, 0x5350465553453031ull);
+        bs_hash128_bytes(&lo, &hi, job->subpass_color_out_slot, sizeof(job->subpass_color_out_slot));
+        bs_hash128_bytes(&lo, &hi, job->subpass_color_in_slot, sizeof(job->subpass_color_in_slot));
+    }
     bs_hash128_u64(&lo, &hi, vs_sh);
     bs_hash128_u64(&lo, &hi, ((uint64_t)job->argbuf_set_mask << 32) | (uint64_t)job->bind_map_count);
     if (job->bind_map_count > 0u) {
@@ -1081,40 +1112,73 @@ static void gpso_populate_template(p_vk_gfx_pipes_t *m, vk_host_gpso_t *hg, cons
                      ((!pso_is_obj_mesh(tpl) && !tpl->is_mesh) ? vk_map_topology_to_pso_flag(d->topology) : 0u);
 
     uint32_t c0_blend_en = 0u, c0_wmask_raw = 0xFu;
-    if (d->has_blend && d->blend_att_count > 0u) {
-        const vk_wire_blend_att_t *ba = &d->blend_atts[0];
-        c0_wmask_raw = ba->color_write_mask & 0xFu;
-        c0_blend_en  = (!d->logic_op_enable && ba->blend_enable) ? 1u : 0u;
-        vk_pack_wire_blend_att(ba, &tpl->blend_enable, &tpl->blend_factors, &tpl->color_write_mask);
-        if (d->logic_op_enable) { tpl->blend_enable = 0u; tpl->blend_factors = 0u; }
-    }
-    for (uint32_t ei = 0u; ei < BS_CORE_MAX_COLOR_ATTS - 1u; ei++) {
-        const vk_wire_blend_att_t *eba = (d->has_blend && (ei + 1u) < d->blend_att_count)
-                                       ? &d->blend_atts[ei + 1u] : NULL;
-        vk_pack_wire_blend_att(eba, &tpl->extra_blend_enable[ei], &tpl->extra_blend_factors[ei],
-                               &tpl->extra_write_mask[ei]);
-        if (d->logic_op_enable) { tpl->extra_blend_enable[ei] = 0u; tpl->extra_blend_factors[ei] = 0u; }
-    }
-
-    if (!p_vk_renderpass_get_subpass_color_formats(m->deps.rp, d->rp_id, d->subpass,
-                                             &tpl->color_format,
-                                             tpl->extra_color_formats,
-                                             &tpl->extra_color_count) &&
-        d->has_dyn_ren) {
-        if (d->dyn_color_count > 0u) {
-            uint32_t f0 = d->dyn_color_formats[0];
-            tpl->color_format = f0 ? vk_map_vk_fmt_to_mtl(f0) : 0xFFFFFFFFu;
-            if (d->dyn_color_count > 1u) {
-                uint32_t ec = d->dyn_color_count - 1u;
-                if (ec > BS_CORE_MAX_COLOR_ATTS - 1u) ec = BS_CORE_MAX_COLOR_ATTS - 1u;
-                tpl->extra_color_count = ec;
-                for (uint32_t ei = 0u; ei < ec; ei++) {
-                    uint32_t fe = d->dyn_color_formats[ei + 1u];
-                    tpl->extra_color_formats[ei] = fe ? vk_map_vk_fmt_to_mtl(fe) : 0u;
-                }
+    if (p_vk_renderpass_get_subpass_fusion(m->deps.rp, d->rp_id, d->subpass,
+                                           &tpl->color_format,
+                                           tpl->extra_color_formats,
+                                           &tpl->extra_color_count,
+                                           tpl->subpass_color_out_slot,
+                                           tpl->subpass_color_in_slot)) {
+        tpl->has_subpass_fusion = 1u;
+        tpl->blend_enable       = 0u;
+        tpl->blend_factors      = 0u;
+        tpl->color_write_mask   = vk_map_color_write_mask(0u);
+        c0_wmask_raw            = 0u;
+        for (uint32_t ei = 0u; ei < BS_CORE_MAX_COLOR_ATTS - 1u; ei++) {
+            tpl->extra_blend_enable[ei]  = 0u;
+            tpl->extra_blend_factors[ei] = 0u;
+            tpl->extra_write_mask[ei]    = vk_map_color_write_mask(0u);
+        }
+        for (uint32_t k = 0u; k < BS_CORE_MAX_COLOR_ATTS; k++) {
+            int8_t p = tpl->subpass_color_out_slot[k];
+            if (p < 0 || (uint32_t)p >= BS_CORE_MAX_COLOR_ATTS) continue;
+            const vk_wire_blend_att_t *ba = (d->has_blend && k < d->blend_att_count) ? &d->blend_atts[k] : NULL;
+            if (p == 0) {
+                vk_pack_wire_blend_att(ba, &tpl->blend_enable, &tpl->blend_factors, &tpl->color_write_mask);
+                c0_wmask_raw = ba ? (ba->color_write_mask & 0xFu) : 0xFu;
+                c0_blend_en  = (!d->logic_op_enable && ba && ba->blend_enable) ? 1u : 0u;
+                if (d->logic_op_enable) { tpl->blend_enable = 0u; tpl->blend_factors = 0u; }
+            } else {
+                uint32_t ei = (uint32_t)(p - 1);
+                vk_pack_wire_blend_att(ba, &tpl->extra_blend_enable[ei], &tpl->extra_blend_factors[ei],
+                                       &tpl->extra_write_mask[ei]);
+                if (d->logic_op_enable) { tpl->extra_blend_enable[ei] = 0u; tpl->extra_blend_factors[ei] = 0u; }
             }
-        } else {
-            tpl->color_format = 0xFFFFFFFFu;
+        }
+    } else {
+        if (d->has_blend && d->blend_att_count > 0u) {
+            const vk_wire_blend_att_t *ba = &d->blend_atts[0];
+            c0_wmask_raw = ba->color_write_mask & 0xFu;
+            c0_blend_en  = (!d->logic_op_enable && ba->blend_enable) ? 1u : 0u;
+            vk_pack_wire_blend_att(ba, &tpl->blend_enable, &tpl->blend_factors, &tpl->color_write_mask);
+            if (d->logic_op_enable) { tpl->blend_enable = 0u; tpl->blend_factors = 0u; }
+        }
+        for (uint32_t ei = 0u; ei < BS_CORE_MAX_COLOR_ATTS - 1u; ei++) {
+            const vk_wire_blend_att_t *eba = (d->has_blend && (ei + 1u) < d->blend_att_count)
+                                           ? &d->blend_atts[ei + 1u] : NULL;
+            vk_pack_wire_blend_att(eba, &tpl->extra_blend_enable[ei], &tpl->extra_blend_factors[ei],
+                                   &tpl->extra_write_mask[ei]);
+            if (d->logic_op_enable) { tpl->extra_blend_enable[ei] = 0u; tpl->extra_blend_factors[ei] = 0u; }
+        }
+        if (!p_vk_renderpass_get_subpass_color_formats(m->deps.rp, d->rp_id, d->subpass,
+                                                 &tpl->color_format,
+                                                 tpl->extra_color_formats,
+                                                 &tpl->extra_color_count) &&
+            d->has_dyn_ren) {
+            if (d->dyn_color_count > 0u) {
+                uint32_t f0 = d->dyn_color_formats[0];
+                tpl->color_format = f0 ? vk_map_vk_fmt_to_mtl(f0) : 0xFFFFFFFFu;
+                if (d->dyn_color_count > 1u) {
+                    uint32_t ec = d->dyn_color_count - 1u;
+                    if (ec > BS_CORE_MAX_COLOR_ATTS - 1u) ec = BS_CORE_MAX_COLOR_ATTS - 1u;
+                    tpl->extra_color_count = ec;
+                    for (uint32_t ei = 0u; ei < ec; ei++) {
+                        uint32_t fe = d->dyn_color_formats[ei + 1u];
+                        tpl->extra_color_formats[ei] = fe ? vk_map_vk_fmt_to_mtl(fe) : 0u;
+                    }
+                }
+            } else {
+                tpl->color_format = 0xFFFFFFFFu;
+            }
         }
     }
     while (tpl->extra_color_count > 0u &&
@@ -1155,7 +1219,8 @@ static void gpso_populate_shader_meta(p_vk_gfx_pipes_t *m, vk_host_gpso_t *hg,
     hg->uses_draw_id       = (uint8_t)((has_vs_m ? vs_m.uses_draw_id : 0u) |
                                        (has_task_m ? task_m.uses_draw_id : 0u) |
                                        (has_mesh_m ? mesh_m.uses_draw_id : 0u));
-    if (hg->uses_draw_id) hg->tpl.pso_flags |= BS_CORE_PSO_FLAG_USES_DRAW_ID;
+    if (hg->uses_draw_id)   hg->tpl.pso_flags |= BS_CORE_PSO_FLAG_USES_DRAW_ID;
+    if (hg->fs_has_discard) hg->tpl.pso_flags |= BS_CORE_PSO_FLAG_FS_DISCARD;
     hg->used_set_mask      = (uint8_t)((has_vs_m ? vs_m.used_set_mask : 0u) |
                                        (has_fs_m ? fs_m.used_set_mask : 0u) |
                                        (has_tcs_m ? tcs_m.used_set_mask : 0u) |
@@ -1225,6 +1290,19 @@ static void gpso_populate_shader_meta(p_vk_gfx_pipes_t *m, vk_host_gpso_t *hg,
     hg->opaque_all_atts = all_op;
 }
 
+static void gpso_clear_slot(p_vk_gfx_pipes_t *m, uint32_t vgpso_id) {
+    if (!m || !m->host_gpsos || vgpso_id == 0u || vgpso_id >= m->gpso_cap) return;
+    vk_host_gpso_t *hg = &m->host_gpsos[vgpso_id];
+    if (!hg->valid) return;
+    p_vk_slot_lru_release(m->lru, hg->phys_slot, vgpso_id);
+    uint32_t mids[7] = { hg->tpl.vs_mod_id, hg->tpl.fs_mod_id, hg->tpl.tcs_mod_id,
+                         hg->tpl.tes_mod_id, hg->tpl.task_mod_id, hg->tpl.mesh_mod_id, hg->tpl.gs_mod_id };
+    bs_mem_zero(m->mem, hg, sizeof(*hg));
+    for (int k = 0; k < 7; k++) {
+        p_vk_shader_sched_shader_release_ref(m->deps.comp, mids[k]);
+    }
+}
+
 void p_vk_gfx_pipes_create_gpso(p_vk_gfx_pipes_t *m, uint32_t vgpso_id, uint32_t fence_slot,
                             const vk_wire_gfx_pipe_desc_t *d, uint32_t desc_bytes) {
     if (!m) return;
@@ -1237,7 +1315,8 @@ void p_vk_gfx_pipes_create_gpso(p_vk_gfx_pipes_t *m, uint32_t vgpso_id, uint32_t
         p_vk_shader_sched_signal_fence(m->deps.comp, fence_slot);
         return;
     }
-    if (m->host_gpsos[vgpso_id].valid) p_vk_gfx_pipes_destroy_gpso(m, vgpso_id);
+    if (m->gpso_pool) (void)vk_id_pool_claim(m->gpso_pool, vgpso_id);
+    if (m->host_gpsos[vgpso_id].valid) gpso_clear_slot(m, vgpso_id);
     vk_host_gpso_t *hg = &m->host_gpsos[vgpso_id];
     bs_mem_zero(m->mem, hg, sizeof(*hg));
     hg->valid = 1u;
@@ -1305,16 +1384,9 @@ void p_vk_gfx_pipes_ensure_gpso(p_vk_gfx_pipes_t *m, uint32_t vgpso_id, uint32_t
 }
 
 void p_vk_gfx_pipes_destroy_gpso(p_vk_gfx_pipes_t *m, uint32_t vgpso_id) {
-    if (!m || !m->host_gpsos || vgpso_id == 0u || vgpso_id >= m->gpso_cap) return;
-    vk_host_gpso_t *hg = &m->host_gpsos[vgpso_id];
-    if (!hg->valid) return;
-    p_vk_slot_lru_release(m->lru, hg->phys_slot, vgpso_id);
-    uint32_t mids[7] = { hg->tpl.vs_mod_id, hg->tpl.fs_mod_id, hg->tpl.tcs_mod_id,
-                         hg->tpl.tes_mod_id, hg->tpl.task_mod_id, hg->tpl.mesh_mod_id, hg->tpl.gs_mod_id };
-    bs_mem_zero(m->mem, hg, sizeof(*hg));
-    for (int k = 0; k < 7; k++) {
-        p_vk_shader_sched_shader_release_ref(m->deps.comp, mids[k]);
-    }
+    if (!m || vgpso_id == 0u || vgpso_id >= VK_MAX_HOST_GPSO) return;
+    gpso_clear_slot(m, vgpso_id);
+    if (m->gpso_pool) vk_id_pool_free(m->gpso_pool, vgpso_id);
 }
 
 /* ---------------- Read-Only Queries ---------------- */

@@ -13,6 +13,7 @@
 #include "bs_forge_temper_contract.h"
 #include "p_vk_shader_sched.h"
 #include "p_vk_descriptors.h"
+#include "p_vk_gfx_pipes.h"
 #include "p_vk_internal.h"
 #include "p_vk_kit_buffer.h"
 #include "p_vk_abi_maps.h"
@@ -998,22 +999,42 @@ static int dq_ask_ds_alloc(const vk_device_query_t *dq, const vk_ask_pkt_t *ask)
     return dq->d.emit_return(dq->d.cb_ctx, &dans, (uint32_t)sizeof(dans));
 }
 
-typedef uint32_t (*dq_alloc_id_fn_t)(const vk_device_query_t *dq, uint32_t arg1);
-static uint32_t dq_alloc_dsl(const vk_device_query_t *dq, uint32_t a1)    { (void)a1; return p_vk_descriptors_alloc_dsl_id(dq->d.desc); }
-static uint32_t dq_alloc_shader(const vk_device_query_t *dq, uint32_t a1) { (void)a1; return p_vk_shader_sched_alloc_shader_id(dq->d.comp); }
-static uint32_t dq_alloc_cmdbuf(const vk_device_query_t *dq, uint32_t a1) { return p_vk_kit_sync_cmdbuf_alloc(dq->d.sync, a1); }
-static uint32_t dq_alloc_tex(const vk_device_query_t *dq, uint32_t a1)    { (void)a1; return p_vk_images_alloc_id(dq->d.tex); }
-static uint32_t dq_alloc_rp(const vk_device_query_t *dq, uint32_t a1)     { (void)a1; return p_vk_renderpass_alloc_rp_id(dq->d.rp); }
-static uint32_t dq_alloc_fb(const vk_device_query_t *dq, uint32_t a1)     { (void)a1; return p_vk_renderpass_alloc_fb_id(dq->d.rp); }
+typedef uint32_t (*dq_alloc_id_fn_t)(const vk_device_query_t *dq, const vk_ask_pkt_t *ask, uint32_t *out_gen);
+static uint32_t dq_alloc_dsl(const vk_device_query_t *dq, const vk_ask_pkt_t *a, uint32_t *g)    { (void)a; (void)g; return p_vk_descriptors_alloc_dsl_id(dq->d.desc); }
+static uint32_t dq_alloc_shader(const vk_device_query_t *dq, const vk_ask_pkt_t *a, uint32_t *g) { (void)a; (void)g; return p_vk_shader_sched_alloc_shader_id(dq->d.comp); }
+static uint32_t dq_alloc_cmdbuf(const vk_device_query_t *dq, const vk_ask_pkt_t *a, uint32_t *g) { (void)g; return p_vk_kit_sync_cmdbuf_alloc(dq->d.sync, a->arg1); }
+static uint32_t dq_alloc_tex(const vk_device_query_t *dq, const vk_ask_pkt_t *a, uint32_t *g)    { (void)a; (void)g; return p_vk_images_alloc_id(dq->d.tex); }
+static uint32_t dq_alloc_rp(const vk_device_query_t *dq, const vk_ask_pkt_t *a, uint32_t *g)     { (void)a; (void)g; return p_vk_renderpass_alloc_rp_id(dq->d.rp); }
+static uint32_t dq_alloc_fb(const vk_device_query_t *dq, const vk_ask_pkt_t *a, uint32_t *g)     { (void)a; (void)g; return p_vk_renderpass_alloc_fb_id(dq->d.rp); }
+static uint32_t dq_alloc_pl(const vk_device_query_t *dq, const vk_ask_pkt_t *a, uint32_t *g)     { (void)a; (void)g; return p_vk_descriptors_alloc_pl_id(dq->d.desc); }
+static uint32_t dq_alloc_gpso(const vk_device_query_t *dq, const vk_ask_pkt_t *a, uint32_t *g)   { (void)a; (void)g; return p_vk_gfx_pipes_alloc_gpso_id(dq->d.pso); }
+static uint32_t dq_alloc_cpso(const vk_device_query_t *dq, const vk_ask_pkt_t *a, uint32_t *g)   { (void)a; (void)g; return p_vk_gfx_pipes_alloc_cpso_id(dq->d.pso); }
+static uint32_t dq_alloc_rt_pso(const vk_device_query_t *dq, const vk_ask_pkt_t *a, uint32_t *g) { (void)a; (void)g; return p_vk_rt_pipes_alloc_pipe_id(dq->d.rt_mgr); }
+static uint32_t dq_alloc_qpool(const vk_device_query_t *dq, const vk_ask_pkt_t *a, uint32_t *g)  { (void)a; (void)g; return p_vk_kit_sync_qpool_alloc_id(dq->d.sync); }
+static uint32_t dq_alloc_event(const vk_device_query_t *dq, const vk_ask_pkt_t *a, uint32_t *g)  { (void)a; (void)g; return p_vk_kit_sync_event_alloc_id(dq->d.sync); }
+static uint32_t dq_alloc_buf(const vk_device_query_t *dq, const vk_ask_pkt_t *a, uint32_t *g)    { return p_vk_kit_buffer_alloc_buf_id(dq->d.mm, a->arg1, (uint32_t)a->aux_u64, g); }
+static uint32_t dq_alloc_mem(const vk_device_query_t *dq, const vk_ask_pkt_t *a, uint32_t *g)    { return p_vk_kit_buffer_alloc_mem_id(dq->d.mm, a->arg1, (uint32_t)a->aux_u64, g); }
+static uint32_t dq_alloc_smp(const vk_device_query_t *dq, const vk_ask_pkt_t *a, uint32_t *g)    { (void)a; return p_vk_images_alloc_smp_id(dq->d.tex, g); }
+static uint32_t dq_alloc_rt_as(const vk_device_query_t *dq, const vk_ask_pkt_t *a, uint32_t *g)  { (void)a; return p_vk_rt_pipes_alloc_as_id(dq->d.rt_mgr, g); }
 
-static constexpr uint32_t kDqAllocIdCap = VK_ALLOC_ID_FB + 1u;
-static const dq_alloc_id_fn_t kDqAllocIdOps[7] = {
+static constexpr uint32_t kDqAllocIdCap = VK_ALLOC_ID_RT_AS + 1u;
+static const dq_alloc_id_fn_t kDqAllocIdOps[17] = {
     [VK_ALLOC_ID_DSL]    = dq_alloc_dsl,
     [VK_ALLOC_ID_SHADER] = dq_alloc_shader,
     [VK_ALLOC_ID_CMDBUF] = dq_alloc_cmdbuf,
     [VK_ALLOC_ID_TEX]    = dq_alloc_tex,
     [VK_ALLOC_ID_RP]     = dq_alloc_rp,
     [VK_ALLOC_ID_FB]     = dq_alloc_fb,
+    [VK_ALLOC_ID_PL]     = dq_alloc_pl,
+    [VK_ALLOC_ID_GPSO]   = dq_alloc_gpso,
+    [VK_ALLOC_ID_CPSO]   = dq_alloc_cpso,
+    [VK_ALLOC_ID_RT_PSO] = dq_alloc_rt_pso,
+    [VK_ALLOC_ID_QPOOL]  = dq_alloc_qpool,
+    [VK_ALLOC_ID_EVENT]  = dq_alloc_event,
+    [VK_ALLOC_ID_BUF]    = dq_alloc_buf,
+    [VK_ALLOC_ID_MEM]    = dq_alloc_mem,
+    [VK_ALLOC_ID_SMP]    = dq_alloc_smp,
+    [VK_ALLOC_ID_RT_AS]  = dq_alloc_rt_as,
 };
 static_assert(sizeof(kDqAllocIdOps) / sizeof(kDqAllocIdOps[0]) == kDqAllocIdCap);
 
@@ -1021,9 +1042,11 @@ static int dq_ask_alloc_id(const vk_device_query_t *dq, const vk_ask_pkt_t *ask)
     vk_ans_cache_pkt_t aans;
     (void)bs_mem_zero(dq->mem, &aans, sizeof(aans));
     aans.qid = ask->qid;
+    uint32_t gen = 0u;
     uint32_t id = (ask->arg0 < kDqAllocIdCap && kDqAllocIdOps[ask->arg0])
-        ? kDqAllocIdOps[ask->arg0](dq, ask->arg1) : 0u;
+        ? kDqAllocIdOps[ask->arg0](dq, ask, &gen) : 0u;
     aans.status      = (id > 0u) ? 0u : 2u;
+    aans.byte_size   = (id > 0u) ? gen : 0u;
     aans.entry_count = id;
     return dq->d.emit_return(dq->d.cb_ctx, &aans, (uint32_t)sizeof(aans));
 }
