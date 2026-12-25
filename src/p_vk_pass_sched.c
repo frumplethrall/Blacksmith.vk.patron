@@ -438,9 +438,9 @@ typedef struct an_dag_scan_st {
     uint32_t       cur_sc_w, cur_sc_h;
     int32_t        u_x0, u_y0, u_x1, u_y1;
     int            rp_is_sub;
-    int32_t        rp_area_x, rp_area_y;
-    uint32_t       rp_area_w, rp_area_h;
-    vk_gpso_info_t cur_hg;
+    int32_t             rp_area_x, rp_area_y;
+    uint32_t            rp_area_w, rp_area_h;
+    vk_gpso_scan_info_t cur_hg;
 } an_dag_scan_st_t;
 
 static int an_dag_depth_bias_ready(const an_dag_scan_st_t *st) {
@@ -456,21 +456,21 @@ static int an_dag_parse_pass_cmd(const p_vk_pass_sched_t *an, const vk_cmd_hdr_t
             return 1;
         case VK_CMD_BIND_PIPE: {
             const vk_cmd_bind_pipe_t *pc = (const vk_cmd_bind_pipe_t *)ch;
-            if (pc->is_compute || !p_vk_gfx_pipes_get_gpso_info(an->deps.pso, pc->pso_slot, &st->cur_hg)) return 0;
+            if (pc->is_compute || !p_vk_gfx_pipes_get_scan_info(an->deps.pso, pc->pso_slot, &st->cur_hg)) return 0;
             if (st->cur_hg.has_side_effects || st->cur_hg.is_tess || st->cur_hg.is_mesh || st->cur_hg.raster_discard || st->cur_hg.vp_count > 1u || st->cur_hg.sc_count > 1u) return 0;
             st->has_cur_hg = 1;
             st->has_pipe   = 1;
             if (st->cur_hg.has_static_vp) {
                 st->has_vp   = 1;
-                st->cur_vp_x = st->cur_hg.vps[0].x;
-                st->cur_vp_w = st->cur_hg.vps[0].w;
-                vk_normalize_viewport_y(st->cur_hg.vps[0].y, st->cur_hg.vps[0].h,
+                st->cur_vp_x = st->cur_hg.vp0.x;
+                st->cur_vp_w = st->cur_hg.vp0.w;
+                vk_normalize_viewport_y(st->cur_hg.vp0.y, st->cur_hg.vp0.h,
                                         &st->cur_vp_y, &st->cur_vp_h, NULL);
             }
             if (st->cur_hg.has_static_sc) {
                 st->has_sc   = 1;
-                st->cur_sc_x = (int32_t)st->cur_hg.scs[0].x; st->cur_sc_y = (int32_t)st->cur_hg.scs[0].y;
-                st->cur_sc_w = st->cur_hg.scs[0].w;          st->cur_sc_h = st->cur_hg.scs[0].h;
+                st->cur_sc_x = (int32_t)st->cur_hg.sc0.x; st->cur_sc_y = (int32_t)st->cur_hg.sc0.y;
+                st->cur_sc_w = st->cur_hg.sc0.w;          st->cur_sc_h = st->cur_hg.sc0.h;
             }
             return 1;
         }
@@ -545,16 +545,10 @@ static int an_dag_parse_pass_cmd(const p_vk_pass_sched_t *an, const vk_cmd_hdr_t
         case VK_CMD_DRAW_INDEXED: {
             if (!st->has_pipe || !st->has_cur_hg || !st->has_vp || !st->has_sc) return 0;
             if (!an_dag_depth_bias_ready(st)) return 0;
-            for (uint32_t ai = 0u; ai < st->cur_hg.vtx_attr_count && ai < 16u; ai++) {
-                uint32_t b = st->cur_hg.vtx_attr_bindings[ai];
-                if (b >= 32u || !(st->vb_bound_mask & (1u << b))) return 0;
-            }
+            if ((st->vb_bound_mask & st->cur_hg.vtx_attr_bind_mask) != st->cur_hg.vtx_attr_bind_mask) return 0;
             if (ch->op == VK_CMD_DRAW_INDEXED && !st->has_ib) return 0;
             if ((st->ds_bound_mask & (uint32_t)st->cur_hg.used_set_mask) != (uint32_t)st->cur_hg.used_set_mask) return 0;
-            if (st->cur_hg.depth_write ||
-                (st->cur_hg.has_stencil &&
-                 (st->cur_hg.stencil_ds_desc.front.write_mask != 0u ||
-                  st->cur_hg.stencil_ds_desc.back.write_mask != 0u))) {
+            if (st->cur_hg.depth_write || st->cur_hg.stencil_writes) {
                 st->has_depth_wr = 1;
             }
             if (st->cur_vp_w > 0.0f && st->cur_vp_h > 0.0f && st->cur_sc_w > 0u && st->cur_sc_h > 0u) {
@@ -783,13 +777,13 @@ static int an_dead_copy_scan_pass(const p_vk_pass_sched_t *an, const vk_dead_cop
         switch (ch->op) {
             case VK_CMD_BIND_PIPE: {
                 const vk_cmd_bind_pipe_t *pc = (const vk_cmd_bind_pipe_t *)ch;
-                vk_gpso_info_t hg;
-                if (pc->is_compute || !p_vk_gfx_pipes_get_gpso_info(an->deps.pso, pc->pso_slot, &hg)) return 0;
+                vk_gpso_scan_info_t hg;
+                if (pc->is_compute || !p_vk_gfx_pipes_get_scan_info(an->deps.pso, pc->pso_slot, &hg)) return 0;
                 if (hg.has_side_effects || hg.is_tess || hg.is_mesh || hg.raster_discard ||
                     hg.vp_count > 1u || hg.sc_count > 1u) return 0;
                 ps->vgpso = pc->pso_slot;
-                if (hg.has_static_vp) { ps->vp_x = hg.vps[0].x; ps->vp_y = hg.vps[0].y; ps->vp_w = hg.vps[0].w; ps->vp_h = hg.vps[0].h; }
-                if (hg.has_static_sc) { ps->sc_x = (int32_t)hg.scs[0].x; ps->sc_y = (int32_t)hg.scs[0].y; ps->sc_w = hg.scs[0].w; ps->sc_h = hg.scs[0].h; }
+                if (hg.has_static_vp) { ps->vp_x = hg.vp0.x; ps->vp_y = hg.vp0.y; ps->vp_w = hg.vp0.w; ps->vp_h = hg.vp0.h; }
+                if (hg.has_static_sc) { ps->sc_x = (int32_t)hg.sc0.x; ps->sc_y = (int32_t)hg.sc0.y; ps->sc_w = hg.sc0.w; ps->sc_h = hg.sc0.h; }
                 if (hg.depth_test || hg.depth_write || hg.has_stencil) ps->uses_depth = 1;
                 break;
             }
@@ -1226,7 +1220,7 @@ static int an_hsr_emit_state_diff(p_vk_pass_sched_t *an, const uint8_t *base,
     return 1;
 }
 
-static void an_hsr_fill_draw_desc(const vk_gpso_info_t *hg, int has_hg, int pass_has_depth,
+static void an_hsr_fill_draw_desc(const vk_gpso_scan_info_t *hg, int has_hg, int pass_has_depth,
                                   int pinned, uint8_t *io_epoch_dir, bs_anvil_hsr_draw_t *out) {
     bs_mem_zero(NULL, out, sizeof(*out));
     out->lane_override = BS_PSO_TBDR_LANE_SPECIAL;
@@ -1269,14 +1263,14 @@ static void an_hsr_fill_draw_desc(const vk_gpso_info_t *hg, int has_hg, int pass
 }
 
 static int an_hsr_track_state_cmd(const p_vk_pass_sched_t *an, const vk_cmd_hdr_t *ch, uint32_t off,
-                                  an_hsr_state_t *st, vk_gpso_info_t *hg, int *has_hg) {
+                                  an_hsr_state_t *st, vk_gpso_scan_info_t *hg, int *has_hg) {
     an_hsr_pkt_t p = { off, ch->size, 0u };
     if (ch->op == VK_CMD_NOP) return 1;
     if (ch->op == VK_CMD_BIND_PIPE && ch->size >= sizeof(vk_cmd_bind_pipe_t)) {
         const vk_cmd_bind_pipe_t *pc = (const vk_cmd_bind_pipe_t *)ch;
         if (pc->is_compute) return 0;
         st->pipe = p;
-        *has_hg  = p_vk_gfx_pipes_get_gpso_info(an->deps.pso, pc->pso_slot, hg);
+        *has_hg  = p_vk_gfx_pipes_get_scan_info(an->deps.pso, pc->pso_slot, hg);
         return 1;
     }
     if (ch->op == VK_CMD_BIND_DS_HOST && ch->size >= sizeof(vk_cmd_bind_ds_host_t)) {
@@ -1314,7 +1308,7 @@ static int an_hsr_rewrite_pass(p_vk_pass_sched_t *an, const uint8_t *base, uint3
     bs_anvil_hsr_draw_t hdraws[VK_HSR_MAX_DRAWS];
     uint32_t order[VK_HSR_MAX_DRAWS];
     an_hsr_state_t cur_st;
-    vk_gpso_info_t cur_hg;
+    vk_gpso_scan_info_t cur_hg;
     bs_mem_zero(NULL, &cur_st, sizeof(cur_st));
     bs_mem_zero(NULL, &cur_hg, sizeof(cur_hg));
     int has_hg = 0, pin_next = 0;
