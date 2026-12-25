@@ -34,28 +34,20 @@ flowchart LR
 
 ---
 
-## Installing (Players)
+## Installation & Build
 
-- **Recommended (1-Click):** Open [Blacksmith](https://github.com/frumplethrall/Blacksmith) → **03 PATRONS** → click **Install** (or **Update**) next to **Blacksmith Vulkan 1.4 Patron**.
-- **Manual:** Download `vk.patron.zip` from [Releases](https://github.com/frumplethrall/Blacksmith.vk.patron/releases), unzip `vk.patron`, and drop it into `~/Library/Application Support/Blacksmith/Patrons/`.
-
----
-
-## Building, Auditing & Testing (Developers)
-
-Built strictly against an installed **[Blacksmith SDK](https://github.com/frumplethrall/Blacksmith.sdk)** (`BLACKSMITH_SDK`, default `~/Library/Application Support/Blacksmith/SDK`) with zero access to `Blacksmith.forge` source:
-
-```sh
-make               # build signed build/vk.patron (MH_BUNDLE)
-make audit         # verify MH_BUNDLE, 1 export, 0 frameworks, 0 globals, deep codesign
-make test          # run Vulkan 1.4 GPU & SPIR-V kit test suites (MTL_DEBUG_LAYER=1)
-make corpus-bench  # run Smelter SPIR-V corpus compilation benchmark
-make release       # stage verified Release Build/Patrons/vk.patron
-make install       # install into ~/Library/Application Support/Blacksmith/Patrons/
-```
+- **Blacksmith App:** Install and update `vk.patron` from the **Patrons** tab in [Blacksmith.app](https://github.com/frumplethrall/Blacksmith). Blacksmith verifies the release archive against [`blacksmith-source.json`](blacksmith-source.json) and installs it into `~/Library/Application Support/Blacksmith/Patrons/`.
+- **Building from Source:** Requires Apple Silicon macOS and an installed [Blacksmith SDK](https://github.com/frumplethrall/Blacksmith.sdk) (`BLACKSMITH_SDK`, default `~/Library/Application Support/Blacksmith/SDK`):
+  ```sh
+  make               # Build signed vk.patron (MH_BUNDLE)
+  make audit         # Verify bundle structure, single export, isolation, and codesign
+  make test          # Run Vulkan 1.4 GPU and SPIR-V test suites (MTL_DEBUG_LAYER=1)
+  make corpus-bench  # Run SPIR-V corpus compilation benchmark
+  make install       # Install into ~/Library/Application Support/Blacksmith/Patrons/
+  ```
 
 ---
 
-## Valid Source & Releases
+## Licensing
 
-This repository ships a verified `blacksmith-source.json` (`kind = "patron"`) stamped with live SHA-256 digests on every GitHub Release so Blacksmith can detect updates automatically and verify integrity before installing.
+- **Blacksmith Vulkan 1.4 Patron (`frumplethrall/Blacksmith.vk.patron`):** [MIT License](LICENSE).
