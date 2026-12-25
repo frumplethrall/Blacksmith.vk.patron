@@ -9,18 +9,20 @@
 #include "p_vk_abi_maps.h"
 #include "p_vk_images.h"
 #include "bs_abi_vk_wire.h"
+#include "bs_forge_frame_contract.h"
 #include "bs_bellows_mem_ops.h"
 
 #include <stddef.h>
 
 typedef struct vk_host_rp {
-    uint8_t           valid;
-    uint32_t          att_count;
-    vk_wire_rp_att_t *atts;
-    uint32_t          sub_count;
-    vk_wire_rp_sub_t *subs;
-    uint32_t          dep_count;
-    vk_wire_rp_dep_t *deps;
+    uint8_t                  valid;
+    uint32_t                 att_count;
+    vk_wire_rp_att_t        *atts;
+    uint32_t                 sub_count;
+    vk_wire_rp_sub_t        *subs;
+    uint32_t                 dep_count;
+    vk_wire_rp_dep_t        *deps;
+    bs_anvil_deferred_plan_t def_plan;
 } vk_host_rp_t;
 
 typedef struct vk_host_fb {
@@ -51,6 +53,9 @@ struct p_vk_renderpass {
     vk_wire_fb_att_t    *active_rp_ov_atts;
     uint32_t             active_rp_ov_cnt;
     uint32_t             active_rp_ov_cap;
+    uint8_t              active_rp_fused;
+    uint32_t             active_rp_fused_in_vtex[BS_CORE_MAX_COLOR_ATTS];
+    uint32_t             active_rp_fused_in_cnt;
 };
 
 static inline void rp_get_swap_info(const p_vk_renderpass_t *m, uint32_t *w, uint32_t *h, uint32_t *fmt) {
@@ -152,6 +157,44 @@ uint32_t p_vk_renderpass_alloc_fb_id(p_vk_renderpass_t *m) {
     return id;
 }
 
+static void rp_plan_deferred_fusion(const p_vk_renderpass_t *m, vk_host_rp_t *rp) {
+    if (!m || !rp || !m->deps.rg || !m->deps.hsr_def || !m->deps.hsr_def->plan_deferred_fusion ||
+        !rp->atts || !rp->subs || rp->att_count == 0u || rp->att_count > 32u ||
+        rp->sub_count < 2u || rp->sub_count > BS_ANVIL_DEF_MAX_SUBPASSES) {
+        return;
+    }
+    bs_anvil_rp_att_desc_t an_atts[32];
+    bs_anvil_subpass_desc_t an_subs[BS_ANVIL_DEF_MAX_SUBPASSES];
+    bs_mem_zero(NULL, an_atts, sizeof(an_atts));
+    bs_mem_zero(NULL, an_subs, sizeof(an_subs));
+    for (uint32_t ai = 0u; ai < rp->att_count; ai++) {
+        an_atts[ai].mtl_fmt      = (uint16_t)rp->atts[ai].mtl_fmt;
+        an_atts[ai].sample_count = (uint8_t)(rp->atts[ai].samples ? rp->atts[ai].samples : 1u);
+        an_atts[ai].load_op      = (uint8_t)rp->atts[ai].load_op;
+        an_atts[ai].store_op     = (uint8_t)rp->atts[ai].store_op;
+        an_atts[ai].ext_use      = (rp->atts[ai].store_op == BS_CORE_STORE_STORE) ? 1u : 0u;
+    }
+    for (uint32_t si = 0u; si < rp->sub_count; si++) {
+        const vk_wire_rp_sub_t *s = &rp->subs[si];
+        if (s->depth_resolve_att >= 0) return;
+        bs_anvil_subpass_desc_t *d = &an_subs[si];
+        d->color_count = (uint8_t)((s->color_count <= BS_ABI_MAX_COLOR_ATTS) ? s->color_count : BS_ABI_MAX_COLOR_ATTS);
+        d->input_count = (uint8_t)((s->input_count <= BS_ABI_MAX_COLOR_ATTS) ? s->input_count : BS_ABI_MAX_COLOR_ATTS);
+        d->flags       = (s->view_mask != 0u) ? BS_ANVIL_DEF_SUB_MULTIVIEW : 0u;
+        d->depth_att   = (s->depth_att >= 0 && (uint32_t)s->depth_att < rp->att_count) ? (int8_t)s->depth_att : -1;
+        for (uint32_t k = 0u; k < BS_ABI_MAX_COLOR_ATTS; k++) {
+            int32_t ca = (k < d->color_count) ? s->color_atts[k] : -1;
+            int32_t ia = (k < d->input_count) ? s->input_atts[k] : -1;
+            d->color_atts[k] = (ca >= 0 && (uint32_t)ca < rp->att_count) ? (int8_t)ca : -1;
+            d->input_atts[k] = (ia >= 0 && (uint32_t)ia < rp->att_count) ? (int8_t)ia : -1;
+            if (k < d->color_count && (s->resolve_atts[k] >= 0 || (k == 0u && s->resolve_att >= 0))) {
+                d->resolve_mask |= (uint8_t)(1u << k);
+            }
+        }
+    }
+    (void)m->deps.hsr_def->plan_deferred_fusion(m->deps.rg, an_atts, rp->att_count, an_subs, rp->sub_count, &rp->def_plan);
+}
+
 void p_vk_renderpass_handle_ctrl(p_vk_renderpass_t *m, const vk_rp_ctrl_pkt_t *p,
                            const uint8_t *raw, uint32_t raw_len) {
     if (!m || !p || !m->host_rps || !m->host_fbs) return;
@@ -197,6 +240,7 @@ void p_vk_renderpass_handle_ctrl(p_vk_renderpass_t *m, const vk_rp_ctrl_pkt_t *p
                         rp->dep_count = p->aux2;
                     }
                 }
+                rp_plan_deferred_fusion(m, rp);
             }
             break;
         }
@@ -305,6 +349,80 @@ int p_vk_renderpass_get_subpass_color_formats(const p_vk_renderpass_t *m, uint32
     }
     if (out_extra_cnt) *out_extra_cnt = ec;
     return 1;
+}
+
+int p_vk_renderpass_get_subpass_fusion(const p_vk_renderpass_t *m, uint32_t rp_id, uint32_t subpass,
+                                       uint32_t *out_c0_fmt,
+                                       uint32_t out_extra_fmts[BS_CORE_MAX_COLOR_ATTS - 1],
+                                       uint32_t *out_extra_cnt,
+                                       int8_t out_color_out_slot[BS_CORE_MAX_COLOR_ATTS],
+                                       int8_t out_color_in_slot[BS_CORE_MAX_COLOR_ATTS]) {
+    if (!m || !m->host_rps || rp_id == 0u || rp_id >= VK_MAX_HOST_RP || !m->host_rps[rp_id].valid) return 0;
+    const vk_host_rp_t *hrp = &m->host_rps[rp_id];
+    const bs_anvil_deferred_plan_t *dp = &hrp->def_plan;
+    if (!dp->fused || dp->union_color_cnt == 0u || subpass > dp->group_end_subpass ||
+        subpass >= BS_ANVIL_DEF_MAX_SUBPASSES || !hrp->atts) {
+        return 0;
+    }
+    int8_t a0 = dp->union_atts[0];
+    if (out_c0_fmt) {
+        uint32_t mf = (a0 >= 0 && (uint32_t)a0 < hrp->att_count) ? hrp->atts[a0].mtl_fmt : 0u;
+        *out_c0_fmt = mf ? mf : BS_CORE_FMT_BGRA8_UNORM;
+    }
+    uint32_t ec = (dp->union_color_cnt > 1u) ? (uint32_t)(dp->union_color_cnt - 1u) : 0u;
+    if (ec > BS_CORE_MAX_COLOR_ATTS - 1u) ec = BS_CORE_MAX_COLOR_ATTS - 1u;
+    for (uint32_t ei = 0u; ei < ec; ei++) {
+        int8_t ae = dp->union_atts[ei + 1u];
+        if (out_extra_fmts) {
+            out_extra_fmts[ei] = (ae >= 0 && (uint32_t)ae < hrp->att_count) ? hrp->atts[ae].mtl_fmt : 0u;
+        }
+    }
+    if (out_extra_cnt) *out_extra_cnt = ec;
+    if (out_color_out_slot) {
+        bs_mem_copy(NULL, out_color_out_slot, BS_CORE_MAX_COLOR_ATTS, dp->out_slot[subpass], BS_ABI_MAX_COLOR_ATTS);
+    }
+    if (out_color_in_slot) {
+        bs_mem_copy(NULL, out_color_in_slot, BS_CORE_MAX_COLOR_ATTS, dp->in_slot[subpass], BS_ABI_MAX_COLOR_ATTS);
+    }
+    return 1;
+}
+
+int p_vk_renderpass_try_fused_next_subpass(p_vk_renderpass_t *m) {
+    if (!m || !m->active_rp_fused || !m->host_rps ||
+        m->active_rp_id == 0u || m->active_rp_id >= VK_MAX_HOST_RP) {
+        return 0;
+    }
+    const vk_host_rp_t *rp = &m->host_rps[m->active_rp_id];
+    if (!rp->valid || !rp->def_plan.fused) return 0;
+    if (m->active_rp_subpass < rp->def_plan.group_end_subpass) {
+        m->active_rp_subpass++;
+        return 1;
+    }
+    m->active_rp_fused        = 0u;
+    m->active_rp_fused_in_cnt = 0u;
+    return 0;
+}
+
+int p_vk_renderpass_is_active_fused(const p_vk_renderpass_t *m) {
+    return (m && m->active_rp_fused) ? 1 : 0;
+}
+
+uint32_t p_vk_renderpass_active_fused_span(const p_vk_renderpass_t *m) {
+    if (!m || !m->active_rp_fused || !m->host_rps ||
+        m->active_rp_id == 0u || m->active_rp_id >= VK_MAX_HOST_RP) {
+        return 0u;
+    }
+    const vk_host_rp_t *rp = &m->host_rps[m->active_rp_id];
+    return (rp->valid && rp->def_plan.fused) ? (uint32_t)rp->def_plan.group_end_subpass : 0u;
+}
+
+uint32_t p_vk_renderpass_get_active_fused_inputs(const p_vk_renderpass_t *m,
+                                                 uint32_t out_vtex[BS_CORE_MAX_COLOR_ATTS]) {
+    if (!m || !m->active_rp_fused || m->active_rp_fused_in_cnt == 0u) return 0u;
+    uint32_t n = (m->active_rp_fused_in_cnt <= BS_CORE_MAX_COLOR_ATTS)
+                     ? m->active_rp_fused_in_cnt : BS_CORE_MAX_COLOR_ATTS;
+    if (out_vtex) bs_mem_copy(NULL, out_vtex, n * sizeof(uint32_t), m->active_rp_fused_in_vtex, n * sizeof(uint32_t));
+    return n;
 }
 
 uint32_t p_vk_renderpass_get_subpass_view_mask(const p_vk_renderpass_t *m, uint32_t rp_id, uint32_t subpass) {
@@ -561,6 +679,92 @@ static void rp_fill_sub_ds(const p_vk_renderpass_t *m, const vk_host_rp_t *rp,
     }
 }
 
+static void rp_build_fused_union_pass(const p_vk_renderpass_t *m, const vk_host_rp_t *rp,
+                                      const vk_wire_fb_att_t *fatts, uint32_t fatt_cnt, int is_ov,
+                                      const vk_wire_clear_val_t *clears, uint32_t clear_cnt,
+                                      uint32_t view_offset, vk_cmd_begin_pass_t *c,
+                                      const uint32_t *raw_clears[BS_CORE_MAX_COLOR_ATTS]) {
+    const bs_anvil_deferred_plan_t *dp = &rp->def_plan;
+    uint32_t uc = dp->union_color_cnt;
+    if (uc > BS_CORE_MAX_COLOR_ATTS) uc = BS_CORE_MAX_COLOR_ATTS;
+    uint32_t tail_sub = (uint32_t)dp->group_end_subpass + 1u;
+    if (uc > 0u) {
+        int32_t ca = dp->union_atts[0];
+        if (ca >= 0 && (uint32_t)ca < fatt_cnt && (uint32_t)ca < rp->att_count &&
+            (fatts[ca].tex_slot != 0u || (fatts[ca].flags & 1u))) {
+            const vk_wire_fb_att_t *fa = &fatts[ca];
+            int memless = ((dp->internal_memless_mask & 1u) != 0u);
+            int next_c  = (tail_sub < rp->sub_count) && rp_att_used_in_range(rp, tail_sub, rp->sub_count, ca, 0u);
+            uint32_t cstore = memless ? BS_CORE_STORE_DONT_CARE : (next_c ? BS_CORE_STORE_STORE : (uint32_t)rp->atts[ca].store_op);
+            uint32_t fa_mf  = fa->mtl_fmt ? (is_ov ? vk_map_vk_fmt_to_mtl(fa->mtl_fmt) : fa->mtl_fmt) : 0u;
+            uint32_t fa_sc  = fa->sample_count ? (uint32_t)fa->sample_count : 1u;
+            uint32_t fa_lay = fa->base_layer + view_offset;
+            vk_tex_info_t fti;
+            if (p_vk_images_get_info(m->deps.tex, fa->tex_slot, &fti)) {
+                fa_sc = fti.sample_count;
+                if (!fa_mf) fa_mf = fti.pixel_format;
+                if (fti.is_view && fti.is_3d) fa_lay += fti.view_base_layer;
+            }
+            c->color_slot   = fa->tex_slot;
+            c->color_gen    = fa->tex_gen;
+            c->color_fmt    = fa_mf ? fa_mf : rp->atts[ca].mtl_fmt;
+            c->sample_count = fa_sc;
+            c->mip_slice_flags |= ((uint32_t)fa->base_mip & 0xFu) | ((fa_lay & 0xFFFu) << 4);
+            c->color_load  = (uint32_t)rp->atts[ca].load_op;
+            c->color_store = 0x10u | cstore;
+            if ((uint32_t)ca < clear_cnt && clears) {
+                raw_clears[0] = clears[ca].u;
+                vk_rp_encode_clear_color_mtl(c->color_fmt, clears[ca].u, c->rgba);
+                if (rp->atts[ca].load_op == BS_CORE_LOAD_CLEAR) c->clear_color = 1u;
+            }
+        }
+    }
+    if (uc > 1u) {
+        c->extra_color_count = uc - 1u;
+        for (uint32_t ei = 0u; ei < c->extra_color_count; ei++) {
+            int32_t eca = dp->union_atts[ei + 1u];
+            if (eca < 0 || (uint32_t)eca >= fatt_cnt || (uint32_t)eca >= rp->att_count ||
+                (fatts[eca].tex_slot == 0u && !(fatts[eca].flags & 1u))) continue;
+            const vk_wire_fb_att_t *efa = &fatts[eca];
+            int memless = ((dp->internal_memless_mask & (1u << (ei + 1u))) != 0u);
+            int next_e  = (tail_sub < rp->sub_count) && rp_att_used_in_range(rp, tail_sub, rp->sub_count, eca, 0u);
+            uint32_t estore = memless ? BS_CORE_STORE_DONT_CARE : (next_e ? BS_CORE_STORE_STORE : (uint32_t)rp->atts[eca].store_op);
+            uint32_t e_lay  = efa->base_layer + view_offset;
+            uint32_t esc    = efa->sample_count ? (uint32_t)efa->sample_count : rp->atts[eca].samples;
+            vk_tex_info_t eti;
+            if (p_vk_images_get_info(m->deps.tex, efa->tex_slot, &eti)) {
+                esc = eti.sample_count;
+                if (eti.is_view && eti.is_3d) e_lay += eti.view_base_layer;
+            }
+            c->extra_colors[ei].tex_slot     = efa->tex_slot;
+            c->extra_colors[ei].tex_gen      = efa->tex_gen;
+            c->extra_colors[ei].load_action  = (uint32_t)rp->atts[eca].load_op;
+            c->extra_colors[ei].store_action = 0x10u | estore;
+            c->extra_colors[ei].level        = efa->base_mip;
+            c->extra_colors[ei].slice        = (uint16_t)e_lay;
+            if (c->sample_count == 0u || esc > c->sample_count) c->sample_count = esc;
+            if ((uint32_t)eca < clear_cnt && clears) {
+                raw_clears[ei + 1u] = clears[eca].u;
+                uint32_t efa_mf = efa->mtl_fmt ? (is_ov ? vk_map_vk_fmt_to_mtl(efa->mtl_fmt) : efa->mtl_fmt) : 0u;
+                vk_rp_encode_clear_color_mtl(efa_mf ? efa_mf : rp->atts[eca].mtl_fmt, clears[eca].u, c->extra_colors[ei].clear_rgba);
+            }
+        }
+    }
+    for (uint32_t s = 0u; s <= dp->group_end_subpass && s < rp->sub_count; s++) {
+        if (rp->subs[s].depth_att >= 0) {
+            rp_fill_sub_ds(m, rp, &rp->subs[s], fatts, fatt_cnt, is_ov, clears, clear_cnt,
+                           0u, view_offset, 0u, c);
+            int32_t da = rp->subs[s].depth_att;
+            int next_d = (tail_sub < rp->sub_count) && rp_att_used_in_range(rp, tail_sub, rp->sub_count, da, 0u);
+            uint32_t dstore = next_d ? BS_CORE_STORE_STORE : (uint32_t)rp->atts[da].store_op;
+            uint32_t sstore = next_d ? BS_CORE_STORE_STORE : (uint32_t)rp->atts[da].stencil_store_op;
+            c->depth_store  = 0x10u | dstore;
+            c->stencil_pack = (c->stencil_pack & ~3u) | (sstore & 3u);
+            break;
+        }
+    }
+}
+
 static void rp_build_begin_pass(const p_vk_renderpass_t *m,
                                 uint32_t rp_id, uint32_t fb_id,
                                 const vk_wire_fb_att_t *ov_atts, uint32_t ov_cnt,
@@ -598,6 +802,9 @@ static void rp_build_begin_pass(const p_vk_renderpass_t *m,
     const uint32_t *raw_clears[BS_CORE_MAX_COLOR_ATTS] = { NULL };
 
     if (rp && fatts && sub_idx < rp->sub_count && rp->subs && rp->atts) {
+        if (rp->def_plan.fused && sub_idx == 0u && view_mask == 0u) {
+            rp_build_fused_union_pass(m, rp, fatts, fatt_cnt, is_ov, clears, clear_cnt, view_offset, c, raw_clears);
+        } else {
         const vk_wire_rp_sub_t *sub = &rp->subs[sub_idx];
         int32_t ca = (sub->color_count > 0u) ? sub->color_atts[0] : -1;
         int32_t ra = sub->resolve_att;
@@ -636,6 +843,7 @@ static void rp_build_begin_pass(const p_vk_renderpass_t *m,
                                  sub_idx, view_offset, vbit, c, raw_clears);
         rp_fill_sub_ds(m, rp, sub, fatts, fatt_cnt, is_ov, clears, clear_cnt,
                        sub_idx, view_offset, vbit, c);
+        }
     } else if (!rp && clears) {
         if (clear_cnt >= 1u) { c->clear_color = 1u; bs_mem_copy(NULL, c->rgba, sizeof(c->rgba), clears[0].u, 16u); }
         if (clear_cnt >= 2u) { c->clear_depth = 1u; bs_mem_copy(NULL, &c->depth, sizeof(c->depth), &clears[1].u[0], 4u); }
@@ -813,10 +1021,11 @@ static void rp_dyn_fill_ds(const p_vk_renderpass_t *m, const vk_cmd_begin_render
     *out_da = da; *out_sa = sa;
 }
 
-int p_vk_renderpass_begin_dyn_view(const p_vk_renderpass_t *m, const vk_cmd_begin_rendering_host_t *dr,
-                             uint32_t view_offset, vk_cmd_begin_pass_t *c,
-                             int *out_is_subrect, uint32_t *out_sub_clr_mask,
-                             vk_cmd_clear_att_t *out_sub_clrs, uint32_t *out_sub_clr_cnt) {
+int p_vk_renderpass_begin_dyn_view_ex(const p_vk_renderpass_t *m, const vk_cmd_begin_rendering_host_t *dr,
+                                uint32_t view_offset, int preserve_stitch_ops,
+                                vk_cmd_begin_pass_t *c,
+                                int *out_is_subrect, uint32_t *out_sub_clr_mask,
+                                vk_cmd_clear_att_t *out_sub_clrs, uint32_t *out_sub_clr_cnt) {
     bs_mem_zero(NULL, c, sizeof(*c));
     c->h.op = VK_CMD_BEGIN_PASS; c->h.size = (uint16_t)((sizeof(*c) + 7u) & ~7u);
     c->depth = 1.0f; c->color_load = 0xFFu; c->depth_load = 0xFFu;
@@ -829,8 +1038,8 @@ int p_vk_renderpass_begin_dyn_view(const p_vk_renderpass_t *m, const vk_cmd_begi
     rp_get_swap_info(m, &sw, &sh, &sfmt);
     const vk_wire_dyn_att_t *atts = (const vk_wire_dyn_att_t *)(dr + 1);
     uint32_t cc = (dr->color_count <= BS_CORE_MAX_COLOR_ATTS) ? dr->color_count : BS_CORE_MAX_COLOR_ATTS;
-    int is_suspending = (dr->reserved & 2u) != 0u;
-    int is_resuming   = (dr->reserved & 4u) != 0u;
+    int is_suspending = (!preserve_stitch_ops && (dr->reserved & 2u) != 0u);
+    int is_resuming   = (!preserve_stitch_ops && (dr->reserved & 4u) != 0u);
     uint32_t att_w = 0u, att_h = 0u;
     const vk_wire_dyn_att_t *da = NULL, *sa = NULL;
     rp_dyn_fill_colors(m, atts, cc, is_suspending, is_resuming, view_offset, sw, sh, sfmt, c, &att_w, &att_h);
@@ -846,7 +1055,19 @@ int p_vk_renderpass_begin_dyn_view(const p_vk_renderpass_t *m, const vk_cmd_begi
                              raw_clears, sa ? (sa->clear_u[1] & 0xFFu) : 0u,
                              dr->area_x, dr->area_y, dr->area_w, dr->area_h,
                              out_is_subrect, out_sub_clr_mask, out_sub_clrs, out_sub_clr_cnt);
+    if (preserve_stitch_ops && (dr->reserved & 4u) != 0u) {
+        if (out_sub_clr_mask) *out_sub_clr_mask = 0u;
+        if (out_sub_clr_cnt)  *out_sub_clr_cnt  = 0u;
+    }
     return 1;
+}
+
+int p_vk_renderpass_begin_dyn_view(const p_vk_renderpass_t *m, const vk_cmd_begin_rendering_host_t *dr,
+                             uint32_t view_offset, vk_cmd_begin_pass_t *c,
+                             int *out_is_subrect, uint32_t *out_sub_clr_mask,
+                             vk_cmd_clear_att_t *out_sub_clrs, uint32_t *out_sub_clr_cnt) {
+    return p_vk_renderpass_begin_dyn_view_ex(m, dr, view_offset, 0, c, out_is_subrect,
+                                             out_sub_clr_mask, out_sub_clrs, out_sub_clr_cnt);
 }
 
 int p_vk_renderpass_begin_dyn(const p_vk_renderpass_t *m, const vk_cmd_begin_rendering_host_t *dr,
@@ -958,6 +1179,31 @@ int p_vk_renderpass_begin_rp_view(p_vk_renderpass_t *m, const vk_cmd_begin_rp_ho
                 m->active_rp_ov_cnt = ov_cnt;
             }
         }
+        m->active_rp_fused        = 0u;
+        m->active_rp_fused_in_cnt = 0u;
+        if (view_mask == 0u && rh->rp_id > 0u && rh->rp_id < VK_MAX_HOST_RP &&
+            m->host_rps && m->host_rps[rh->rp_id].valid && m->host_rps[rh->rp_id].def_plan.fused) {
+            const vk_host_rp_t *rp = &m->host_rps[rh->rp_id];
+            const vk_host_fb_t *fb = (rh->fb_id > 0u && rh->fb_id < VK_MAX_HOST_FB && m->host_fbs && m->host_fbs[rh->fb_id].valid)
+                                     ? &m->host_fbs[rh->fb_id] : NULL;
+            const vk_wire_fb_att_t *fa = (m->active_rp_ov_cnt > 0u) ? m->active_rp_ov_atts : (fb ? fb->atts : NULL);
+            uint32_t fcnt              = (m->active_rp_ov_cnt > 0u) ? m->active_rp_ov_cnt  : (fb ? fb->att_count : 0u);
+            m->active_rp_fused = 1u;
+            for (uint32_t s = 0u; fa && s <= rp->def_plan.group_end_subpass && s < rp->sub_count; s++) {
+                for (uint32_t k = 0u; k < rp->subs[s].input_count && k < VK_WIRE_MAX_COLOR_ATTS; k++) {
+                    int32_t ia = rp->subs[s].input_atts[k];
+                    if (ia < 0 || (uint32_t)ia >= fcnt || fa[ia].tex_slot == 0u) continue;
+                    uint32_t vt = fa[ia].tex_slot;
+                    int dup = 0;
+                    for (uint32_t j = 0u; j < m->active_rp_fused_in_cnt; j++) {
+                        if (m->active_rp_fused_in_vtex[j] == vt) { dup = 1; break; }
+                    }
+                    if (!dup && m->active_rp_fused_in_cnt < BS_CORE_MAX_COLOR_ATTS) {
+                        m->active_rp_fused_in_vtex[m->active_rp_fused_in_cnt++] = vt;
+                    }
+                }
+            }
+        }
     }
     rp_build_begin_pass(m, rh->rp_id, rh->fb_id,
                         m->active_rp_ov_cnt ? m->active_rp_ov_atts : NULL, m->active_rp_ov_cnt,
@@ -1003,8 +1249,10 @@ void p_vk_renderpass_next_subpass(p_vk_renderpass_t *m, vk_cmd_begin_pass_t *out
 
 void p_vk_renderpass_end_rp(p_vk_renderpass_t *m) {
     if (!m) return;
-    m->active_rp_id = 0u;
-    m->active_fb_id = 0u;
+    m->active_rp_id           = 0u;
+    m->active_fb_id           = 0u;
+    m->active_rp_fused        = 0u;
+    m->active_rp_fused_in_cnt = 0u;
 }
 
 int p_vk_renderpass_is_simple_single_subpass(const p_vk_renderpass_t *m, uint32_t rp_id) {
