@@ -1,33 +1,36 @@
 # Blacksmith Vulkan 1.4 Patron (`frumplethrall/Blacksmith.vk.patron`)
 
-The **Vulkan 1.4 Patron (`vk.patron`)** translates Vulkan 1.4 applications and Windows games directly onto Apple Silicon **Metal 4** — featuring native SPIR-V lowering via Blacksmith's Smelter AIR compiler, Hardware Ray Tracing (`VK_KHR_ray_tracing_pipeline` & `VK_KHR_ray_query`), Mesh Shaders (`VK_EXT_mesh_shader`), dynamic rendering, descriptor indexing, and a borrowed Khronos bridge consumed by `dxvk.patron` and `vkd3d.patron`.
+[![Latest Release](https://img.shields.io/github/v/release/frumplethrall/Blacksmith.vk.patron?display_name=tag&label=Release)](https://github.com/frumplethrall/Blacksmith.vk.patron/releases/latest)
 
-- **Patron Version:** `0.2.3.3` (Minimum Blacksmith SDK: `0.4.4.0`, `sdk_abi = 1`)
-- **Provides:** `driver.vk`, `guest.rpc.vk`
-- **Requires:** None (Blacksmith Forge Runtime only)
-- **Category:** Graphics Driver *(Recommended)*
+**Blacksmith Vulkan 1.4 Patron (`vk.patron`)** translates Vulkan 1.4 applications and Windows games directly onto Apple Silicon **Metal 4** through [Blacksmith Forge](https://github.com/frumplethrall/Blacksmith.forge)—with native SPIR-V lowering to binary AIR, hardware ray tracing, mesh shaders, dynamic rendering, and descriptor indexing.
+
+Built strictly against the [Blacksmith SDK](https://github.com/frumplethrall/Blacksmith.sdk), `vk.patron` also publishes a shared Vulkan service consumed by higher-level Direct3D translation Patrons (`dxvk.patron` and `vkd3d.patron`), allowing Vulkan, Direct3D 9–11, and Direct3D 12 workloads to share a single Metal 4 device, swapchain, and GPU timeline without MoltenVK.
+
+- **Capabilities Provided:** `driver.vk`, `guest.rpc.vk`
+- **Dependencies:** Standalone (requires no other Patron)
+- **License:** [MIT License](LICENSE)
 
 ---
 
-## How `vk.patron` Works
+## How It Works
 
 ```mermaid
 flowchart LR
-    GAME["Vulkan Game or DXVK / VKD3D\n(Wine vulkan-1.dll or Khronos ICD)"]
-    ING["Shopkeep Ingress\n(guest.rpc.vk Channel)"]
-    VK["vk.patron (MH_BUNDLE)\nSPIR-V Kit · Pass Sched · Descriptors · RT · Images"]
-    FG["Blacksmith Forge Doorways\nshader · pso · binding · frame · resource · display · sync"]
-    MTL["Apple Silicon Metal 4\nSmelter AIR · Tongs Tier-2 · Anvil TBDR · Core Lanes"]
+    Game["Vulkan Game or DXVK / VKD3D\n(Wine vulkan-1.dll or Khronos ICD)"]
+    Ing["Shopkeep Ingress\n(Guest Vulkan Channel)"]
+    VK["vk.patron (MH_BUNDLE)\nSPIR-V Lowering · Pass Scheduling · Descriptors · RT"]
+    Forge["Blacksmith Forge\n(Sealed C23 Doorways)"]
+    MTL["Apple Silicon Metal 4\nSmelter AIR · Tongs · Anvil TBDR · Core Lanes"]
 
-    GAME --> ING
-    ING --> VK
-    VK --> FG
-    FG --> MTL
+    Game --> Ing
+    Ing --> VK
+    VK --> Forge
+    Forge --> MTL
 ```
 
-- **Zero SPIRV-Cross & Zero Runtime MSL:** `vk.patron`'s private SPIR-V Kit (`kit_spirv/`) decodes Vulkan SPIR-V into neutral shader modules and hands them to Forge's `"forge.shader.v1"` doorway, where Smelter emits binary Apple Metal 4 AIR `.metallib` shaders directly.
-- **Borrowed Vulkan Bridge (`"vk.v1"`):** Publishes `p_vk_service_v1_t` so `dxvk.patron` (D3D9–D3D11) and `vkd3d.patron` (D3D12) share one Metal 4 device, swapchain, and GPU timeline without double-booting Blacksmith or shipping MoltenVK.
-- **Built-In Diagnostics:** Supports `Ctrl+Cmd+K` live frame capture tucked directly into the active Nibbler `.nibble` archive.
+- **Direct SPIR-V to Binary AIR:** Decodes Vulkan SPIR-V into neutral shader modules and hands them to Blacksmith Smelter, emitting binary Apple Metal 4 AIR with no SPIRV-Cross and no runtime shader text generation.
+- **Shared Vulkan Bridge:** Exposes a single shared Vulkan device and timeline for Direct3D translation Patrons, avoiding duplicate engine instances or external translation shims.
+- **Frame Diagnostics:** Integrates live frame capture (`Ctrl+Cmd+K`) directly into active Nibbler `.nibble` diagnostic archives.
 
 ---
 
