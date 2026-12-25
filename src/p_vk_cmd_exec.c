@@ -741,7 +741,7 @@ static constexpr uint32_t kCeWiredCmdDynMask =
     VK_DYN_DEPTH_BOUNDS_EN_BIT | VK_DYN_PRIM_RESTART_BIT | VK_DYN_LINE_STIPPLE_BIT |
     VK_DYN_RT_STACK_SIZE_BIT;
 
-static uint32_t ce_bind_pipe_apply_ds(vk_cmd_exec_t *ce, uint32_t pso_id, const vk_gpso_info_t *hg,
+static uint32_t ce_bind_pipe_apply_ds(vk_cmd_exec_t *ce, uint32_t pso_id, const vk_gpso_bind_info_t *hg,
                                       uint32_t *out_ds_gen) {
     uint64_t dyn = hg->dyn_state_mask;
     if (__builtin_expect((dyn & ~kCeWiredPipeDynMask) != 0ull, 0)) {
@@ -788,7 +788,7 @@ static uint32_t ce_bind_pipe_apply_ds(vk_cmd_exec_t *ce, uint32_t pso_id, const 
     return ds_slot;
 }
 
-static uint32_t ce_bind_pipe_apply_raster_vp(vk_cmd_exec_t *ce, const vk_gpso_info_t *hg) {
+static uint32_t ce_bind_pipe_apply_raster_vp(vk_cmd_exec_t *ce, const vk_gpso_bind_info_t *hg) {
     uint64_t dyn = hg->dyn_state_mask;
     if (hg->has_static_stencil_ref) {
         ce->gfx.cur_stencil_ref = 0x10000u | (uint32_t)(hg->stencil_ref_front & 0xFFu) |
@@ -807,7 +807,7 @@ static uint32_t ce_bind_pipe_apply_raster_vp(vk_cmd_exec_t *ce, const vk_gpso_in
     ce->gfx.cur_sl_enable        = hg->sample_locs_enable;
     ce->gfx.cur_sl_dynamic       = (dyn & VK_WIRE_DYN_SAMPLE_LOCATIONS) ? 1u : 0u;
     ce->gfx.cur_sl_static_cnt    = hg->sample_locs_count;
-    if (hg->sample_locs_count > 0u) {
+    if (hg->sample_locs_count > 0u && hg->sample_locs) {
         bs_mem_copy(NULL, ce->gfx.cur_sl_static, sizeof(ce->gfx.cur_sl_static),
                     hg->sample_locs, (uint64_t)hg->sample_locs_count * sizeof(bs_core_sample_pos_t));
     }
@@ -815,12 +815,12 @@ static uint32_t ce_bind_pipe_apply_raster_vp(vk_cmd_exec_t *ce, const vk_gpso_in
     ce->gfx.cur_robust_vtx    = hg->robust_vtx;
     if (!ce->gfx.cur_vb_dyn_stride) {
         ce->gfx.cur_vb_stride_set_mask = 0u;
-        if (ce->gfx.cur_robust_vtx) {
+        if (ce->gfx.cur_robust_vtx && hg->vb_strides) {
             bs_mem_copy(NULL, ce->gfx.cur_vb_strides, sizeof(ce->gfx.cur_vb_strides),
                         hg->vb_strides, sizeof(ce->gfx.cur_vb_strides));
             ce->gfx.vb_strides_dirty = 1u;
         }
-    } else {
+    } else if (hg->vb_strides) {
         for (uint32_t b = 0u; b < P_VK_BIND_MAX_PULL_BINDS; b++) {
             if (!(ce->gfx.cur_vb_stride_set_mask & (1u << b)) && hg->vb_strides[b] != 0u) ce->gfx.cur_vb_strides[b] = hg->vb_strides[b];
         }
@@ -848,13 +848,13 @@ static uint32_t ce_bind_pipe_apply_raster_vp(vk_cmd_exec_t *ce, const vk_gpso_in
         ce->gfx.cur_bias_clamp  = hg->depth_bias_clamp;
         rmask |= BS_CORE_RASTER_DEPTH_BIAS_BIT;
     }
-    if (hg->has_static_blend_const) {
+    if (hg->has_static_blend_const && hg->blend_const) {
         bs_mem_copy(NULL, ce->gfx.cur_blend_rgba, sizeof(ce->gfx.cur_blend_rgba),
                     hg->blend_const, sizeof(ce->gfx.cur_blend_rgba));
         rmask |= BS_CORE_RASTER_BLEND_COLOR_BIT;
     }
     if (rmask != 0u) ce->gfx.cur_raster_dirty = 1u;
-    if (hg->has_static_vp) {
+    if (hg->has_static_vp && hg->vps) {
         uint32_t vc = hg->vp_count ? (uint32_t)hg->vp_count : 1u;
         if (vc > BS_CORE_MAX_VIEWPORTS) vc = BS_CORE_MAX_VIEWPORTS;
         ce->gfx.vp_valid_mask = 0u;
@@ -871,7 +871,7 @@ static uint32_t ce_bind_pipe_apply_raster_vp(vk_cmd_exec_t *ce, const vk_gpso_in
     } else if (hg->vp_count > 0u) {
         ce->gfx.vp_count = hg->vp_count;
     }
-    if (hg->has_static_sc) {
+    if (hg->has_static_sc && hg->scs) {
         uint32_t sc = hg->sc_count ? (uint32_t)hg->sc_count : 1u;
         if (sc > BS_CORE_MAX_VIEWPORTS) sc = BS_CORE_MAX_VIEWPORTS;
         ce->gfx.sc_valid_mask = 0u;
@@ -901,8 +901,8 @@ static void ce_exec_bind_pipe(vk_cmd_exec_t *ce, const vk_cmd_bind_pipe_t *c) {
         ce->cur_comp_mod_id = mid;
         return;
     }
-    vk_gpso_info_t hg;
-    if (!p_vk_gfx_pipes_get_gpso_info(ce->d.pso, c->pso_slot, &hg)) {
+    vk_gpso_bind_info_t hg;
+    if (!p_vk_gfx_pipes_get_bind_info(ce->d.pso, c->pso_slot, &hg)) {
         if (ce->d.pipes && BS_PSO_ID_IS_VALID(p_vk_kit_pipe_resolve_pso(ce->d.pipes, c->pso_slot, 0u))) {
             ce->gfx.cur_vgpso_id  = 0u;
             ce->gfx.cur_pso_slot  = c->pso_slot;
@@ -916,6 +916,16 @@ static void ce_exec_bind_pipe(vk_cmd_exec_t *ce, const vk_cmd_bind_pipe_t *c) {
         }
         return;
     }
+    uint32_t prev_pso_slot = ce->gfx.cur_pso_slot;
+    uint32_t prev_cull     = ce->gfx.cur_cull_mode;
+    uint32_t prev_front    = ce->gfx.cur_front_face;
+    uint32_t prev_ds_slot  = ce->gfx.cur_ds_slot;
+    uint32_t prev_ds_gen   = ce->gfx.cur_ds_gen;
+    uint32_t prev_sref     = ce->gfx.cur_stencil_ref;
+    uint8_t  prev_wl       = ce->gfx.cur_wide_line;
+    uint8_t  prev_vpc      = ce->gfx.vp_count;
+    uint8_t  prev_scc      = ce->gfx.sc_count;
+
     uint32_t phys_pso = 0u, eff_pso_gen = 0u;
     p_vk_gfx_pipes_ensure_gpso(ce->d.pso, c->pso_slot, &phys_pso, &eff_pso_gen);
     ce->gfx.cur_vgpso_id = c->pso_slot;
@@ -930,36 +940,46 @@ static void ce_exec_bind_pipe(vk_cmd_exec_t *ce, const vk_cmd_bind_pipe_t *c) {
         ce->gfx.cur_prim_type = hg.prim_type;
         ce->gfx.cur_vk_topo   = hg.vk_topo;
     }
-    uint8_t prev_wl = ce->gfx.cur_wide_line;
     ce->gfx.cur_is_tess = hg.is_tess; ce->gfx.cur_patch_cp = hg.patch_cp; ce->gfx.cur_tess_obj_tpg = hg.tess_obj_tpg;
     ce->gfx.cur_tess_obj_z = hg.tess_obj_z; ce->gfx.cur_gs_out_topo = hg.gs_out_topo; ce->gfx.cur_is_mesh = hg.is_mesh;
     ce->gfx.cur_wide_line = hg.wide_line;
-    ce->gfx.cur_stage_mask   = (uint8_t)((hg.fs_mod_id ? 1u : 0u) | (hg.gs_mod_id ? 2u : 0u) |
-                                         (hg.tcs_mod_id ? 4u : 0u) | (hg.is_mesh ? 8u : 0u) | (hg.tes_mod_id ? 16u : 0u));
-    bs_mem_copy(NULL, ce->gfx.cur_mesh_obj_tpg,  sizeof(ce->gfx.cur_mesh_obj_tpg), hg.mesh_obj_tpg,  sizeof(ce->gfx.cur_mesh_obj_tpg));
-    bs_mem_copy(NULL, ce->gfx.cur_mesh_mesh_tpg, sizeof(ce->gfx.cur_mesh_mesh_tpg), hg.mesh_mesh_tpg, sizeof(ce->gfx.cur_mesh_mesh_tpg));
+    ce->gfx.cur_stage_mask = hg.stage_mask;
+    if (__builtin_expect(hg.is_mesh && hg.mesh_obj_tpg && hg.mesh_mesh_tpg, 0)) {
+        bs_mem_copy(NULL, ce->gfx.cur_mesh_obj_tpg,  sizeof(ce->gfx.cur_mesh_obj_tpg), hg.mesh_obj_tpg,  sizeof(ce->gfx.cur_mesh_obj_tpg));
+        bs_mem_copy(NULL, ce->gfx.cur_mesh_mesh_tpg, sizeof(ce->gfx.cur_mesh_mesh_tpg), hg.mesh_mesh_tpg, sizeof(ce->gfx.cur_mesh_mesh_tpg));
+    }
 
     uint32_t ds_gen = 1u;
     uint32_t ds_slot = ce_bind_pipe_apply_ds(ce, c->pso_slot, &hg, &ds_gen);
     if (__builtin_expect(vk_diag_capture_is_active(ce->d.diag), 0)) {
-        vk_diag_pipe_info_t pi = {
-            c->pso_slot, phys_pso, &hg,
-            ce->gfx.cur_depth_test, ce->gfx.cur_depth_write, ce->gfx.cur_depth_op,
-            ce->gfx.cur_cull_mode, ce->gfx.cur_front_face,
-            ce->gfx.cur_stencil_en, ce->gfx.cur_stencil_en_dyn, ce->gfx.cur_stencil_ref,
-            ds_slot, ds_gen
-        };
-        vk_diag_capture_on_bind_pipe(ce->d.diag, &pi);
+        vk_gpso_info_t full_hg;
+        if (p_vk_gfx_pipes_get_gpso_info(ce->d.pso, c->pso_slot, &full_hg)) {
+            vk_diag_pipe_info_t pi = {
+                c->pso_slot, phys_pso, &full_hg,
+                ce->gfx.cur_depth_test, ce->gfx.cur_depth_write, ce->gfx.cur_depth_op,
+                ce->gfx.cur_cull_mode, ce->gfx.cur_front_face,
+                ce->gfx.cur_stencil_en, ce->gfx.cur_stencil_en_dyn, ce->gfx.cur_stencil_ref,
+                ds_slot, ds_gen
+            };
+            vk_diag_capture_on_bind_pipe(ce->d.diag, &pi);
+        }
     }
     uint32_t rmask = ce_bind_pipe_apply_raster_vp(ce, &hg) | ((prev_wl != ce->gfx.cur_wide_line) ? BS_CORE_RASTER_FILL_MODE_BIT : 0u);
     if (vk_pass_exec_is_in_pass(ce->d.pass_exec)) {
         bs_core_set_pso_t pso;
         vk_pass_exec_resolve_compat_pso(ce->d.pass_exec, phys_pso, eff_pso_gen, ce->gfx.cur_vp_neg, &pso);
         ce_set_pso(ce, &pso);
-        bs_core_set_ds_t ds = { ds_slot, ds_gen, ce->gfx.cur_stencil_ref, 0u };
-        ce_set_ds(ce, &ds);
+        if (prev_pso_slot == 0u || ds_slot != prev_ds_slot || ds_gen != prev_ds_gen ||
+            ce->gfx.cur_stencil_ref != prev_sref) {
+            bs_core_set_ds_t ds = { ds_slot, ds_gen, ce->gfx.cur_stencil_ref, 0u };
+            ce_set_ds(ce, &ds);
+        }
         p_vk_gfx_pipes_emit_gfx_spec_ubo(ce->d.pso, ce->gfx.cur_vgpso_id, phys_pso);
-        vk_pass_exec_emit_vp_sc(ce->d.pass_exec, &ce->gfx);
+        if (prev_cull != ce->gfx.cur_cull_mode || prev_front != ce->gfx.cur_front_face ||
+            prev_wl != ce->gfx.cur_wide_line || hg.has_static_vp || hg.has_static_sc ||
+            prev_vpc != ce->gfx.vp_count || prev_scc != ce->gfx.sc_count) {
+            vk_pass_exec_emit_vp_sc(ce->d.pass_exec, &ce->gfx);
+        }
         if (rmask != 0u) vk_pass_exec_emit_raster_state(ce->d.pass_exec, &ce->gfx, rmask);
     }
 }
