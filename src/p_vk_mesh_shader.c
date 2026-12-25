@@ -42,6 +42,13 @@ static void mesh_fill_stage_req(const p_vk_mesh_shader_compile_in_t *in, uint32_
                           in->fs_att_logic_fmt, sizeof(req->fs_att_logic_fmt));
         req->logic_op_enable = in->logic_op_enable ? 1u : 0u;
         req->logic_op        = in->logic_op & 15u;
+        if (in->has_subpass_fusion) {
+            req->has_subpass_fusion = 1u;
+            (void)bs_mem_copy(NULL, req->subpass_color_out_slot, sizeof(req->subpass_color_out_slot),
+                              in->subpass_color_out_slot, sizeof(req->subpass_color_out_slot));
+            (void)bs_mem_copy(NULL, req->subpass_color_in_slot, sizeof(req->subpass_color_in_slot),
+                              in->subpass_color_in_slot, sizeof(req->subpass_color_in_slot));
+        }
     }
 }
 

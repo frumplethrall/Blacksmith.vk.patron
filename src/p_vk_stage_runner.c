@@ -381,6 +381,13 @@ static int stage_handle_compile_fail(const p_vk_stage_runner_env_t *env, const c
 
 /* ---------------- Tessellation, Mesh, Graphics & Compute Compilers ---------------- */
 
+static void stage_hash_subpass_fusion(const vk_pipe_compile_job_t *j, uint64_t *lo, uint64_t *hi) {
+    if (!j || !j->has_subpass_fusion) return;
+    bs_hash128_u64(lo, hi, 0x5350465553453031ull);
+    bs_hash128_bytes(lo, hi, j->subpass_color_out_slot, sizeof(j->subpass_color_out_slot));
+    bs_hash128_bytes(lo, hi, j->subpass_color_in_slot, sizeof(j->subpass_color_in_slot));
+}
+
 static void stage_fill_fs_req(bs_mem_t *mem, const vk_pipe_compile_job_t *j,
                               const uint32_t *fs_words, uint32_t fs_wc, int depth_only,
                               uint32_t c0_fmt, uint32_t extra_cnt, const uint32_t *extra_fmts,
@@ -405,6 +412,13 @@ static void stage_fill_fs_req(bs_mem_t *mem, const vk_pipe_compile_job_t *j,
     out->logic_op_enable = (j->logic_op_enable && !depth_only) ? 1u : 0u;
     out->logic_op        = j->logic_op & 15u;
     vk_fill_fs_att_logic_fmts(depth_only, j->color_format, j->extra_color_count, j->extra_color_formats, out->fs_att_logic_fmt);
+    if (j->has_subpass_fusion && !depth_only) {
+        out->has_subpass_fusion = 1u;
+        (void)bs_mem_copy(mem, out->subpass_color_out_slot, sizeof(out->subpass_color_out_slot),
+                          j->subpass_color_out_slot, sizeof(out->subpass_color_out_slot));
+        (void)bs_mem_copy(mem, out->subpass_color_in_slot, sizeof(out->subpass_color_in_slot),
+                          j->subpass_color_in_slot, sizeof(out->subpass_color_in_slot));
+    }
 }
 
 static void stage_fill_mesh_in(const p_vk_stage_runner_env_t *env, const vk_pipe_compile_job_t *j,
@@ -424,6 +438,13 @@ static void stage_fill_mesh_in(const p_vk_stage_runner_env_t *env, const vk_pipe
     min->logic_op_enable   = (j->logic_op_enable && !depth_only) ? 1u : 0u;
     min->logic_op          = j->logic_op & 15u;
     vk_fill_fs_att_logic_fmts(depth_only, j->color_format, j->extra_color_count, j->extra_color_formats, min->fs_att_logic_fmt);
+    if (j->has_subpass_fusion && !depth_only) {
+        min->has_subpass_fusion = 1u;
+        (void)bs_mem_copy(env->mem, min->subpass_color_out_slot, sizeof(min->subpass_color_out_slot),
+                          j->subpass_color_out_slot, sizeof(min->subpass_color_out_slot));
+        (void)bs_mem_copy(env->mem, min->subpass_color_in_slot, sizeof(min->subpass_color_in_slot),
+                          j->subpass_color_in_slot, sizeof(min->subpass_color_in_slot));
+    }
     min->task_spec_count   = j->task_spec_count; min->task_specs = j->task_specs;
     min->mesh_spec_count   = j->mesh_spec_count; min->mesh_specs = j->mesh_specs;
     min->fs_spec_count     = j->fs_spec_count;   min->fs_specs   = j->fs_specs;
@@ -485,6 +506,7 @@ static void stage_hash_tess_key(const vk_pipe_compile_job_t *j, const p_vk_kit_s
     bs_hash128_u64(&klo, &khi, ((uint64_t)j->sample_mask_kill) |
                                ((uint64_t)vk_fs_compile_flags(j->pso_flags, j->sample_mask_kill) << 32));
     bs_hash128_u64(&klo, &khi, vk_pack_fs_logic_key(j->logic_op_enable, j->logic_op, depth_only, j->color_format, j->extra_color_count, j->extra_color_formats));
+    stage_hash_subpass_fusion(j, &klo, &khi);
     bs_hash128_u64(&klo, &khi, vs_wc);  bs_hash128_bytes(&klo, &khi, vs_w, vs_wc * 4u);
     bs_hash128_u64(&klo, &khi, tcs_wc); if (tcs_w && tcs_wc > 0u) bs_hash128_bytes(&klo, &khi, tcs_w, tcs_wc * 4u);
     bs_hash128_u64(&klo, &khi, tes_wc); bs_hash128_bytes(&klo, &khi, tes_w, tes_wc * 4u);
@@ -783,6 +805,7 @@ static void stage_hash_gs_key(const vk_pipe_compile_job_t *j, int depth_only, in
                                ((uint64_t)vk_fs_compile_flags(j->pso_flags, j->sample_mask_kill) << 28) |
                                ((uint64_t)j->multiview << 32) | ((uint64_t)j->sample_mask_kill << 33));
     bs_hash128_u64(&klo, &khi, vk_pack_fs_logic_key(j->logic_op_enable, j->logic_op, depth_only, j->color_format, j->extra_color_count, j->extra_color_formats));
+    stage_hash_subpass_fusion(j, &klo, &khi);
     bs_hash128_u64(&klo, &khi, vs_wc); bs_hash128_bytes(&klo, &khi, vs_w, vs_wc * 4u);
     bs_hash128_u64(&klo, &khi, gs_w ? gs_wc : 0u);
     if (gs_w && gs_wc > 0u) bs_hash128_bytes(&klo, &khi, gs_w, gs_wc * 4u);
@@ -928,6 +951,13 @@ static void stage_capture_mesh_stage(const p_vk_stage_runner_env_t *env,
         rq.logic_op_enable = (j->logic_op_enable && !depth_only) ? 1u : 0u;
         rq.logic_op        = j->logic_op & 15u;
         vk_fill_fs_att_logic_fmts(depth_only, j->color_format, j->extra_color_count, j->extra_color_formats, rq.fs_att_logic_fmt);
+        if (j->has_subpass_fusion && !depth_only) {
+            rq.has_subpass_fusion = 1u;
+            (void)bs_mem_copy(env->mem, rq.subpass_color_out_slot, sizeof(rq.subpass_color_out_slot),
+                              j->subpass_color_out_slot, sizeof(rq.subpass_color_out_slot));
+            (void)bs_mem_copy(env->mem, rq.subpass_color_in_slot, sizeof(rq.subpass_color_in_slot),
+                              j->subpass_color_in_slot, sizeof(rq.subpass_color_in_slot));
+        }
     }
     stage_capture_bundle_stage(env, &rq, is_reject);
 }
@@ -965,6 +995,7 @@ static void stage_hash_mesh_key(const vk_pipe_compile_job_t *j, int has_task, in
                                ((uint64_t)vk_fs_compile_flags(j->pso_flags, j->sample_mask_kill) << 25) |
                                ((uint64_t)j->multiview << 28) | ((uint64_t)j->sample_mask_kill << 32));
     bs_hash128_u64(&klo, &khi, vk_pack_fs_logic_key(j->logic_op_enable, j->logic_op, depth_only, j->color_format, j->extra_color_count, j->extra_color_formats));
+    stage_hash_subpass_fusion(j, &klo, &khi);
     bs_hash128_u64(&klo, &khi, has_task ? task_wc : 0u);
     if (has_task) bs_hash128_bytes(&klo, &khi, task_w, task_wc * 4u);
     bs_hash128_u64(&klo, &khi, mesh_wc);
@@ -1245,6 +1276,7 @@ static void stage_hash_gfx_key(const vk_pipe_compile_job_t *j, const bs_core_pso
     };
     bs_hash128_bytes(&lo, &hi, meta, sizeof(meta));
     bs_hash128_u64(&lo, &hi, vk_pack_fs_logic_key(j->logic_op_enable, j->logic_op, depth_only, j->color_format, j->extra_color_count, j->extra_color_formats));
+    stage_hash_subpass_fusion(j, &lo, &hi);
     if (!depth_only && j->extra_color_count > 0u) {
         bs_hash128_bytes(&lo, &hi, pso->extra_color_formats, sizeof(pso->extra_color_formats));
     }

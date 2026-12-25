@@ -32,6 +32,9 @@ typedef struct p_vk_mesh_shader_compile_in {
     uint8_t                        fs_att_logic_fmt[8];
     uint8_t                        logic_op_enable;
     uint8_t                        logic_op;
+    uint8_t                        has_subpass_fusion;
+    int8_t                         subpass_color_out_slot[8];
+    int8_t                         subpass_color_in_slot[8];
     uint32_t                       task_spec_count;
     uint32_t                       mesh_spec_count;
     uint32_t                       fs_spec_count;

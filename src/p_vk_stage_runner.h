@@ -144,6 +144,9 @@ typedef struct vk_pipe_compile_job {
     uint8_t                 urgent;
     uint8_t                 logic_op_enable;
     uint8_t                 logic_op;
+    uint8_t                 has_subpass_fusion;
+    int8_t                  subpass_color_out_slot[BS_CORE_MAX_COLOR_ATTS];
+    int8_t                  subpass_color_in_slot[BS_CORE_MAX_COLOR_ATTS];
     uint32_t                sample_mask_kill;
     uint32_t                rasterization_stream;
 } vk_pipe_compile_job_t;
