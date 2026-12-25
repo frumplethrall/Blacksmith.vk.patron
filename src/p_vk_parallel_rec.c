@@ -42,8 +42,12 @@ typedef struct vk_async_item {
     uint8_t *uma_copy;
     uint32_t uma_copy_off;
     uint32_t uma_copy_len;
+    uint32_t arena_end;
+    uint8_t  uma_from_arena;
     uint8_t  inline_body[VK_ASYNC_INLINE_BYTES];
 } vk_async_item_t;
+
+#define VK_ASYNC_ARENA_BYTES (2u * 1024u * 1024u)
 
 typedef struct vk_async_q {
     bs_os_thread_t  *thread;
@@ -64,6 +68,10 @@ typedef struct vk_async_q {
     uint8_t          has_uncommitted_work;
     uint64_t         fn_seq;
     vk_async_item_t *items;
+    uint8_t         *arena;
+    uint32_t         arena_head;
+    uint32_t         arena_tail;
+    uint32_t         arena_live;
 } vk_async_q_t;
 
 static constexpr uint32_t kVkAsyncOpBase = VK_KIND_CREATE_SWAPCHAIN;
@@ -204,8 +212,9 @@ static void pr_async_worker_main(void *arg) {
             return;
         }
         vk_async_item_t item = q->items[q->head];
-        q->items[q->head].heap_body = NULL;
-        q->items[q->head].uma_copy  = NULL;
+        q->items[q->head].heap_body      = NULL;
+        q->items[q->head].uma_copy       = NULL;
+        q->items[q->head].uma_from_arena = 0u;
         q->head = (q->head + 1u) & (VK_ASYNC_Q_SLOTS - 1u);
         uint32_t new_cnt = q->count - 1u;
         __atomic_store_n(&q->count, new_cnt, __ATOMIC_RELEASE);
@@ -231,10 +240,36 @@ static void pr_async_worker_main(void *arg) {
         bs_nibbler_station_end(pr->d.nibbler, "subsys.vk", "vk_worker_exec", 4000u, t0_w,
                                item.vk_kind, item.in_len, __func__);
         bs_mem_host_free(NULL, item.heap_body);
-        bs_mem_host_free(NULL, item.uma_copy);
+        if (!item.uma_from_arena) bs_mem_host_free(NULL, item.uma_copy);
 
         bs_lock_lock(&q->mtx);
+        if (item.uma_from_arena) {
+            if (q->arena_live > 0u) q->arena_live--;
+            if (q->arena_live == 0u) { q->arena_head = 0u; q->arena_tail = 0u; }
+            else                     { q->arena_head = item.arena_end; }
+        }
     }
+}
+
+static uint8_t *pr_async_arena_alloc_locked(vk_async_q_t *q, uint32_t len, uint32_t *out_end) {
+    uint32_t need = (len + 15u) & ~15u;
+    if (!q->arena || need == 0u || need > VK_ASYNC_ARENA_BYTES / 2u) return NULL;
+    if (q->arena_live == 0u) { q->arena_head = 0u; q->arena_tail = 0u; }
+    uint32_t off = 0u;
+    if (q->arena_tail >= q->arena_head) {
+        if (VK_ASYNC_ARENA_BYTES - q->arena_tail >= need) off = q->arena_tail;
+        else if (q->arena_head >= need)                   off = 0u;
+        else                                              return NULL;
+    } else if (q->arena_head - q->arena_tail >= need) {
+        off = q->arena_tail;
+    } else {
+        return NULL;
+    }
+    uint32_t end_pos = off + need;
+    q->arena_tail = end_pos;
+    q->arena_live++;
+    *out_end = end_pos;
+    return q->arena + off;
 }
 
 static int pr_async_ensure_started_locked(vk_parallel_rec_t *pr) {
@@ -244,6 +279,10 @@ static int pr_async_ensure_started_locked(vk_parallel_rec_t *pr) {
     if (!q->items) {
         q->items = (vk_async_item_t *)bs_mem_host_calloc(NULL, VK_ASYNC_Q_SLOTS, sizeof(vk_async_item_t));
         if (!q->items) return 0;
+    }
+    if (!q->arena) {
+        q->arena = (uint8_t *)bs_mem_host_alloc(NULL, VK_ASYNC_ARENA_BYTES, 16u);
+        q->arena_head = q->arena_tail = q->arena_live = 0u;
     }
     q->thread = bs_os_thread_spawn(pr_async_worker_main, pr);
     if (!q->thread) return 0;
@@ -344,6 +383,7 @@ static int pr_async_enqueue_locked(vk_parallel_rec_t *pr, uint32_t vk_kind,
                                    const void *in_body, uint32_t in_len,
                                    uint8_t async_commit_mode, uint64_t explicit_fn) {
     vk_async_q_t *q = &pr->async_q;
+    if (!pr_async_wait_space_locked(pr, vk_kind, in_len)) return 0;
     uint8_t *heap = NULL;
     if (async_commit_mode == 0u && in_len > VK_ASYNC_INLINE_BYTES) {
         heap = (uint8_t *)bs_mem_host_alloc(NULL, in_len, 16u);
@@ -351,22 +391,23 @@ static int pr_async_enqueue_locked(vk_parallel_rec_t *pr, uint32_t vk_kind,
         if (in_body) bs_mem_copy(NULL, heap, in_len, in_body, in_len);
     }
     uint8_t *uma_copy = NULL;
-    uint32_t uma_off = 0u, uma_len = 0u;
+    uint32_t uma_off = 0u, uma_len = 0u, arena_end = 0u;
+    uint8_t  from_arena = 0u;
     bs_vk_bulk_ref_t uref;
     if (async_commit_mode == 0u && pr->d.mm && pr_async_extract_uma_ref(vk_kind, in_body, in_len, &uref)) {
         const void *src = p_vk_kit_buffer_uma_ptr(pr->d.mm, uref.offset, uref.length);
         if (src) {
-            uma_copy = (uint8_t *)bs_mem_host_alloc(NULL, uref.length, 16u);
-            if (!uma_copy) { bs_mem_host_free(NULL, heap); return 0; }
+            uma_copy = pr_async_arena_alloc_locked(q, uref.length, &arena_end);
+            if (uma_copy) {
+                from_arena = 1u;
+            } else {
+                uma_copy = (uint8_t *)bs_mem_host_alloc(NULL, uref.length, 16u);
+                if (!uma_copy) { bs_mem_host_free(NULL, heap); return 0; }
+            }
             bs_mem_copy(NULL, uma_copy, uref.length, src, uref.length);
             uma_off = uref.offset;
             uma_len = uref.length;
         }
-    }
-    if (!pr_async_wait_space_locked(pr, vk_kind, in_len)) {
-        bs_mem_host_free(NULL, heap);
-        bs_mem_host_free(NULL, uma_copy);
-        return 0;
     }
     vk_async_item_t *slot = &q->items[q->tail];
     slot->vk_kind           = vk_kind;
@@ -377,6 +418,8 @@ static int pr_async_enqueue_locked(vk_parallel_rec_t *pr, uint32_t vk_kind,
     slot->uma_copy          = uma_copy;
     slot->uma_copy_off      = uma_off;
     slot->uma_copy_len      = uma_len;
+    slot->arena_end         = arena_end;
+    slot->uma_from_arena    = from_arena;
     if (async_commit_mode == 0u && in_len > 0u && in_len <= VK_ASYNC_INLINE_BYTES && in_body) {
         bs_mem_copy(NULL, slot->inline_body, sizeof(slot->inline_body), in_body, in_len);
     }
@@ -407,11 +450,14 @@ static void pr_async_shutdown(vk_parallel_rec_t *pr) {
     if (q->items) {
         for (uint32_t i = 0u; i < VK_ASYNC_Q_SLOTS; i++) {
             bs_mem_host_free(NULL, q->items[i].heap_body);
-            bs_mem_host_free(NULL, q->items[i].uma_copy);
+            if (!q->items[i].uma_from_arena) bs_mem_host_free(NULL, q->items[i].uma_copy);
         }
         bs_mem_host_free(NULL, q->items);
         q->items = NULL;
     }
+    bs_mem_host_free(NULL, q->arena);
+    q->arena = NULL;
+    q->arena_head = q->arena_tail = q->arena_live = 0u;
     q->sync_ready = 0;
 }
 
