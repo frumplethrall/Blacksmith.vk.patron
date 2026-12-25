@@ -85,6 +85,63 @@ bool op_is_side_effect(uint32_t op) {
   return op == 63u || op == 64u || op == 99u || op == 224u || op == 225u || spv_op_is_atomic(op);
 }
 
+/* Sorted unconditional external side-effect SPIR-V opcodes (excluding pointer OpStore/OpCopyMemory*). */
+constexpr uint32_t kSpvExtSideEffectOps[] = {
+  99u,   /* OpImageWrite */
+  275u,  /* OpWritePipe */
+  277u,  /* OpReservedWritePipe */
+  318u,  /* OpAtomicFlagTestAndSet */
+  319u,  /* OpAtomicFlagClear */
+  4165u, /* OpTensorWriteARM */
+  4434u, /* OpUntypedGroupAsyncCopyKHR */
+  4445u, /* OpTraceRayKHR */
+  4446u, /* OpExecuteCallableKHR */
+  4458u, /* OpCooperativeMatrixStoreKHR */
+  5256u, /* OpHitObjectTraceRayMotionNV */
+  5260u, /* OpHitObjectTraceRayNV */
+  5264u, /* OpHitObjectExecuteShaderNV */
+  5290u, /* OpCooperativeVectorOuterProductAccumulateNV */
+  5291u, /* OpCooperativeVectorReduceSumAccumulateNV */
+  5303u, /* OpCooperativeVectorStoreNV */
+  5310u, /* OpHitObjectReorderExecuteShaderEXT */
+  5311u, /* OpHitObjectTraceReorderExecuteEXT */
+  5312u, /* OpHitObjectTraceMotionReorderExecuteEXT */
+  5316u, /* OpHitObjectTraceRayEXT */
+  5317u, /* OpHitObjectTraceRayMotionEXT */
+  5319u, /* OpHitObjectExecuteShaderEXT */
+  5339u, /* OpTraceRayMotionNV */
+  5344u, /* OpExecuteCallableNV */
+  5360u, /* OpCooperativeMatrixStoreNV */
+  5364u, /* OpBeginInvocationInterlockEXT */
+  5368u, /* OpCooperativeMatrixStoreTensorNV */
+  5576u, /* OpSubgroupBlockWriteINTEL */
+  5578u, /* OpSubgroupImageBlockWriteINTEL */
+  5581u, /* OpSubgroupImageMediaBlockWriteINTEL */
+  5947u, /* OpWritePipeBlockingINTEL */
+  6235u, /* OpSubgroup2DBlockStoreINTEL */
+  6259u, /* OpPredicatedStoreINTEL */
+};
+
+constexpr bool spv_ext_se_table_sorted() {
+  for (size_t i = 1u; i < (sizeof(kSpvExtSideEffectOps) / sizeof(kSpvExtSideEffectOps[0])); i++) {
+    if (kSpvExtSideEffectOps[i - 1u] >= kSpvExtSideEffectOps[i]) return false;
+  }
+  return true;
+}
+static_assert(spv_ext_se_table_sorted(), "kSpvExtSideEffectOps must stay strictly ascending");
+
+bool spv_op_is_ext_side_effect(uint32_t op) {
+  if (spv_op_is_atomic(op)) return true;
+  size_t lo = 0u, hi = sizeof(kSpvExtSideEffectOps) / sizeof(kSpvExtSideEffectOps[0]);
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2u;
+    if (kSpvExtSideEffectOps[mid] == op) return true;
+    if (kSpvExtSideEffectOps[mid] < op) lo = mid + 1u;
+    else hi = mid;
+  }
+  return false;
+}
+
 bool spv_has_bda_cap(const uint32_t *words, uint32_t word_count) {
   SpvCursor cur;
   if (!spv_cursor_init(&cur, words, word_count)) return false;
@@ -514,7 +571,7 @@ uint8_t p_vk_kit_spirv_spv_has_side_effects(const uint32_t *w, uint32_t wc) {
   forge_air::SpvInst ins;
   while (forge_air::spv_cursor_next(&cur, &ins)) {
     const uint32_t *iw = &w[ins.pos];
-    if (ins.op == 99u || forge_air::spv_op_is_atomic(ins.op)) { has_se = 1u; break; }
+    if (forge_air::spv_op_is_ext_side_effect(ins.op)) { has_se = 1u; break; }
     if (ins.op == 16u && ins.len >= 3u && iw[2] == 11u) { has_se = 1u; break; }
     if (ins.op == 71u && ins.len >= 3u && iw[1] < bound) {
       if (iw[2] == 24u) non_wr[iw[1]] = 1u;
