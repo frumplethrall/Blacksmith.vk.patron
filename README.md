@@ -2,7 +2,7 @@
 
 The **Vulkan 1.4 Patron (`vk.patron`)** translates Vulkan 1.4 applications and Windows games directly onto Apple Silicon **Metal 4** — featuring native SPIR-V lowering via Blacksmith's Smelter AIR compiler, Hardware Ray Tracing (`VK_KHR_ray_tracing_pipeline` & `VK_KHR_ray_query`), Mesh Shaders (`VK_EXT_mesh_shader`), dynamic rendering, descriptor indexing, and a borrowed Khronos bridge consumed by `dxvk.patron` and `vkd3d.patron`.
 
-- **Patron Version:** `0.2.1.0` (Minimum Blacksmith SDK: `0.4.1.0`, `sdk_abi = 1`)
+- **Patron Version:** `0.2.3.1` (Minimum Blacksmith SDK: `0.4.3.0`, `sdk_abi = 1`)
 - **Provides:** `driver.vk`, `guest.rpc.vk`
 - **Requires:** None (Blacksmith Forge Runtime only)
 - **Category:** Graphics Driver *(Recommended)*
