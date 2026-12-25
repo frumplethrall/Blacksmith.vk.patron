@@ -31,11 +31,16 @@ typedef struct vk_id_pool_cfg {
 typedef int (*vk_id_pool_grow_fn)(uint32_t old_cap, uint32_t new_cap, void *ctx);
 
 vk_id_pool_t *vk_id_pool_create(const vk_id_pool_cfg_t *cfg);
+vk_id_pool_t *vk_id_pool_create_gen(const vk_id_pool_cfg_t *cfg);
 void          vk_id_pool_destroy(vk_id_pool_t *pool);
 
 uint32_t vk_id_pool_alloc(vk_id_pool_t *pool, vk_id_pool_grow_fn on_grow, void *grow_ctx);
+uint32_t vk_id_pool_alloc_gen(vk_id_pool_t *pool, vk_id_pool_grow_fn on_grow, void *grow_ctx, uint32_t *out_gen);
+uint32_t vk_id_pool_alloc_top_gen(vk_id_pool_t *pool, uint32_t *out_gen);
 void     vk_id_pool_free(vk_id_pool_t *pool, uint32_t id);
+void     vk_id_pool_free_gen(vk_id_pool_t *pool, uint32_t id, uint32_t expected_gen);
 int      vk_id_pool_claim(vk_id_pool_t *pool, uint32_t id);
+int      vk_id_pool_claim_exclusive_gen(vk_id_pool_t *pool, uint32_t id, uint32_t *out_gen);
 int      vk_id_pool_is_used(const vk_id_pool_t *pool, uint32_t id);
 uint32_t vk_id_pool_high_water(const vk_id_pool_t *pool);
 
