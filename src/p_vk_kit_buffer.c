@@ -190,11 +190,11 @@ static void mm_vbuf_clear_locked(struct vk_mem_vbuf_ent *vb) {
     __atomic_store_n(&vb->owns_buf,   0u,   __ATOMIC_RELAXED);
     __atomic_store_n(&vb->buf_id.raw, 0ull, __ATOMIC_RELAXED);
     __atomic_store_n(&vb->base_off,   0u,   __ATOMIC_RELAXED);
-    vb->vbuf_gen  = 0u;
-    vb->byte_size = 0u;
-    vb->usage     = 0u;
-    vb->slab_id   = 0u;
-    vb->flags     = 0u;
+    __atomic_store_n(&vb->vbuf_gen,   0u,   __ATOMIC_RELAXED);
+    __atomic_store_n(&vb->byte_size,  0u,   __ATOMIC_RELAXED);
+    __atomic_store_n(&vb->usage,      0u,   __ATOMIC_RELAXED);
+    __atomic_store_n(&vb->slab_id,    0u,   __ATOMIC_RELAXED);
+    __atomic_store_n(&vb->flags,      0u,   __ATOMIC_RELAXED);
 }
 
 static int mm_ensure_tables_locked(p_vk_kit_buffer_t *mm) {
@@ -538,9 +538,16 @@ void p_vk_kit_buffer_slab_destroy(p_vk_kit_buffer_t *mm, uint32_t slab_id, uint3
                 for (uint32_t bi = 1u; bi <= vlim; bi++) {
                     struct vk_mem_vbuf_ent *vb = &mm->vbufs[bi];
                     if (!vb->valid || vb->slab_id != slab_id) continue;
-                    vb->slab_id = 0u;
+                    mm_vbuf_seq_begin(vb);
+                    __atomic_store_n(&vb->slab_id, 0u, __ATOMIC_RELAXED);
+                    if (!vb->owns_buf) {
+                        __atomic_store_n(&vb->buf_id.raw, 0ull, __ATOMIC_RELAXED);
+                        __atomic_store_n(&vb->base_off,   0u,   __ATOMIC_RELAXED);
+                        __atomic_store_n(&vb->is_shared,  0u,   __ATOMIC_RELAXED);
+                        __atomic_store_n(&vb->owns_buf,   0u,   __ATOMIC_RELAXED);
+                    }
+                    mm_vbuf_seq_end(vb);
                     if (vb->owns_buf) continue;
-                    mm_vbuf_publish_locked(vb, (bs_buf_id){ 0ull }, 0u, 0u, 0u);
                     if (bda_cb && (vb->flags & VK_MEM_VBUF_FLAG_BDA)) {
                         mm_bda_vec_push(&unbind, bi, (bs_buf_id){ 0ull }, 0u);
                     }
@@ -639,11 +646,12 @@ int p_vk_kit_buffer_vbuf_create(p_vk_kit_buffer_t *mm, uint32_t vbuf_id, uint32_
     uint32_t  old_flags = vb->flags;
     mm_vbuf_seq_begin(vb);
     mm_vbuf_clear_locked(vb);
-    __atomic_store_n(&vb->valid, 1u, __ATOMIC_RELAXED);
-    vb->vbuf_gen  = vbuf_gen;
-    vb->byte_size = byte_size;
-    vb->usage     = usage;
-    vb->flags     = ((usage & VK_MEM_USAGE_BDA) != 0u) ? VK_MEM_VBUF_FLAG_BDA : 0u;
+    __atomic_store_n(&vb->valid,     1u,        __ATOMIC_RELAXED);
+    __atomic_store_n(&vb->vbuf_gen,  vbuf_gen,  __ATOMIC_RELAXED);
+    __atomic_store_n(&vb->byte_size, byte_size, __ATOMIC_RELAXED);
+    __atomic_store_n(&vb->usage,     usage,     __ATOMIC_RELAXED);
+    __atomic_store_n(&vb->flags,     ((usage & VK_MEM_USAGE_BDA) != 0u) ? VK_MEM_VBUF_FLAG_BDA : 0u,
+                     __ATOMIC_RELAXED);
     mm_vbuf_seq_end(vb);
     if (old_valid && old_own && BS_BUF_ID_IS_VALID(old_bid)) mm_destroy_buf(mm, old_bid, retire_frame);
     if (old_valid && (old_flags & VK_MEM_VBUF_FLAG_BDA) && BS_BUF_ID_IS_VALID(old_bid)) {
@@ -679,7 +687,9 @@ int p_vk_kit_buffer_vbuf_bind(p_vk_kit_buffer_t *mm, uint32_t vbuf_id, uint32_t 
         mm_vbuf_publish_locked(vb, (bs_buf_id){ 0ull }, vb->base_off, vb->is_shared, 0u);
         mm_destroy_buf(mm, old_bid, retire_frame);
     }
-    vb->slab_id = slab_id;
+    mm_vbuf_seq_begin(vb);
+    __atomic_store_n(&vb->slab_id, slab_id, __ATOMIC_RELAXED);
+    mm_vbuf_seq_end(vb);
     sl->bound_total++;
     if (sl->is_shared && BS_BUF_ID_IS_VALID(sl->buf_id)) {
         sl->ever_bound = 1u;
@@ -700,7 +710,9 @@ int p_vk_kit_buffer_vbuf_bind(p_vk_kit_buffer_t *mm, uint32_t vbuf_id, uint32_t 
             }
         } else if (!mm_vbuf_materialize_dev_locked(mm, vbuf_id, vb, &bda)) {
             if (sl->bound_total > 0u) sl->bound_total--;
-            vb->slab_id = 0u;
+            mm_vbuf_seq_begin(vb);
+            __atomic_store_n(&vb->slab_id, 0u, __ATOMIC_RELAXED);
+            mm_vbuf_seq_end(vb);
             bs_lock_unlock(&mm->tbl_lock);
             return 0;
         }
@@ -746,6 +758,7 @@ void p_vk_kit_buffer_vbuf_destroy(p_vk_kit_buffer_t *mm, uint32_t vbuf_id, uint3
 
 int p_vk_kit_buffer_vbuf_resolve(p_vk_kit_buffer_t *mm, uint32_t vbuf_id, vk_mem_vbuf_binding_t *out) {
     if (!mm || !out || vbuf_id == 0u || vbuf_id >= VK_MEM_MAX_VBUFS) return 0;
+    if (p_vk_kit_buffer_vbuf_resolve_ro(mm, vbuf_id, out)) return 1;
     struct vk_mem_bda_notif bda = { 0u, 0u, { 0ull } };
     vk_mem_bda_cb_t bda_cb  = NULL;
     void           *bda_ctx = NULL;
@@ -798,11 +811,41 @@ int p_vk_kit_buffer_vbuf_resolve_ro(const p_vk_kit_buffer_t *mm, uint32_t vbuf_i
 
 int p_vk_kit_buffer_vbuf_get_info(const p_vk_kit_buffer_t *mm, uint32_t vbuf_id, vk_mem_vbuf_info_t *out) {
     if (!mm || !out || vbuf_id == 0u || vbuf_id >= VK_MEM_MAX_VBUFS) return 0;
-    bs_lock_t *lk = (bs_lock_t *)(uintptr_t)&mm->tbl_lock;
-    bs_lock_lock(lk);
-    int rc = mm_vbuf_get_info_locked(mm, vbuf_id, out);
-    bs_lock_unlock(lk);
-    return rc;
+    const struct vk_mem_vbuf_ent *vbufs = __atomic_load_n(&mm->vbufs, __ATOMIC_ACQUIRE);
+    if (!vbufs) return 0;
+    const struct vk_mem_vbuf_ent *vb = &vbufs[vbuf_id];
+    for (;;) {
+        uint32_t s1 = __atomic_load_n(&vb->seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) { __asm__ volatile("yield"); continue; }
+        uint8_t  valid = __atomic_load_n(&vb->valid,      __ATOMIC_RELAXED);
+        uint8_t  sh    = __atomic_load_n(&vb->is_shared,  __ATOMIC_RELAXED);
+        uint8_t  own   = __atomic_load_n(&vb->owns_buf,   __ATOMIC_RELAXED);
+        uint32_t vgen  = __atomic_load_n(&vb->vbuf_gen,   __ATOMIC_RELAXED);
+        uint32_t bsz   = __atomic_load_n(&vb->byte_size,  __ATOMIC_RELAXED);
+        uint32_t usg   = __atomic_load_n(&vb->usage,      __ATOMIC_RELAXED);
+        uint32_t sid   = __atomic_load_n(&vb->slab_id,    __ATOMIC_RELAXED);
+        uint32_t off   = __atomic_load_n(&vb->base_off,   __ATOMIC_RELAXED);
+        uint32_t flg   = __atomic_load_n(&vb->flags,      __ATOMIC_RELAXED);
+        uint64_t raw   = __atomic_load_n(&vb->buf_id.raw, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&vb->seq, __ATOMIC_RELAXED);
+        if (s1 == s2) {
+            if (!valid) return 0;
+            out->valid     = valid;
+            out->is_shared = sh;
+            out->owns_buf  = own;
+            out->pad       = 0u;
+            out->vbuf_gen  = vgen;
+            out->byte_size = bsz;
+            out->usage     = usg;
+            out->slab_id   = sid;
+            out->base_off  = (!own) ? off : 0u;
+            out->flags     = flg;
+            out->pad2      = 0u;
+            out->buf_id    = (bs_buf_id){ raw };
+            return 1;
+        }
+    }
 }
 
 const void *p_vk_kit_buffer_vbuf_cpu_ptr(const p_vk_kit_buffer_t *mm, uint32_t vbuf_id,
@@ -836,8 +879,10 @@ void p_vk_kit_buffer_vbuf_set_flag(p_vk_kit_buffer_t *mm, uint32_t vbuf_id, uint
     bs_lock_lock(&mm->tbl_lock);
     if (mm->vbufs && mm->vbufs[vbuf_id].valid) {
         struct vk_mem_vbuf_ent *vb = &mm->vbufs[vbuf_id];
-        if (enabled) vb->flags |= flag_bit;
-        else         vb->flags &= ~flag_bit;
+        uint32_t nflg = enabled ? (vb->flags | flag_bit) : (vb->flags & ~flag_bit);
+        mm_vbuf_seq_begin(vb);
+        __atomic_store_n(&vb->flags, nflg, __ATOMIC_RELAXED);
+        mm_vbuf_seq_end(vb);
         if (enabled && (flag_bit & VK_MEM_VBUF_FLAG_BDA) && BS_BUF_ID_IS_VALID(vb->buf_id)) {
             bda.vbuf_id  = vbuf_id;
             bda.buf_id   = vb->buf_id;
@@ -882,8 +927,9 @@ int p_vk_kit_buffer_sparse_create_buf(p_vk_kit_buffer_t *mm, uint32_t slot, uint
     __atomic_store_n(&vb->valid,      1u,      __ATOMIC_RELAXED);
     __atomic_store_n(&vb->owns_buf,   1u,      __ATOMIC_RELAXED);
     __atomic_store_n(&vb->buf_id.raw, bid.raw, __ATOMIC_RELAXED);
-    vb->vbuf_gen  = sbd.gen;
-    vb->byte_size = (byte_size > UINT32_MAX) ? UINT32_MAX : (uint32_t)byte_size;
+    __atomic_store_n(&vb->vbuf_gen,  sbd.gen, __ATOMIC_RELAXED);
+    __atomic_store_n(&vb->byte_size, (byte_size > UINT32_MAX) ? UINT32_MAX : (uint32_t)byte_size,
+                     __ATOMIC_RELAXED);
     mm_vbuf_seq_end(vb);
     bs_lock_unlock(&mm->tbl_lock);
     return 1;
