@@ -61,6 +61,8 @@ int  vk_pass_hazards_ds_has_dirty_tex(const vk_pass_hazards_t *hz, uint32_t ds_i
 void vk_pass_hazards_mark_vtex_read_mask(const vk_pass_hazards_t *hz, vk_hazard_read_mask_t *mask, uint32_t vtex_id);
 void vk_pass_hazards_mark_ds_reads(const vk_pass_hazards_t *hz, vk_hazard_read_mask_t *mask, uint32_t ds_id);
 int  vk_pass_hazards_mask_test(const vk_hazard_read_mask_t *mask, uint32_t phys_slot);
+void vk_pass_hazards_set_fused_inputs(vk_pass_hazards_t *hz, const uint32_t *vtex_slots, uint32_t count);
+int  vk_pass_hazards_is_fused_input(const vk_pass_hazards_t *hz, uint32_t vtex_id);
 
 void vk_pass_hazards_on_compute_bind_tex(vk_pass_hazards_t *hz, uint32_t vtex_id);
 /* Returns 1 if compute dispatch may overlap the prior render pass (increments nobar_comp);

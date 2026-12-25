@@ -131,6 +131,7 @@ typedef struct ps_sim_state {
     uint32_t cur_sc_w;
     uint32_t cur_sc_h;
     uint8_t  cur_sc_valid;
+    uint32_t fused_next_rem;
 } ps_sim_state_t;
 
 /* ============================================================================
@@ -935,6 +936,7 @@ static void ps_init_scan_state(vk_pass_prescan_t *ps, const vk_pass_prescan_in_t
     sim->vb0_fs    = 0u;
     sim->saw_ind_barrier = 0u;
     sim->saw_user_draw   = 0u;
+    sim->fused_next_rem  = p_vk_renderpass_active_fused_span(ps->d.rp);
     if (g->cur_vb_valid[0] && ps->d.mm && g->cur_vb0_voff == 0u && g->cur_vb0_vbuf != 0u) {
         vk_mem_vbuf_info_t vbi;
         if (p_vk_kit_buffer_vbuf_get_info(ps->d.mm, g->cur_vb0_vbuf, &vbi) &&
@@ -1430,6 +1432,10 @@ static void ps_ip_push_desc(ps_in_pass_ctx_t *c, const vk_cmd_hdr_t *sh) {
     if (sizeof(*pd) + ent_bytes > (size_t)sh->size) return;
     const vk_ds_write_ent_t *ents = (const vk_ds_write_ent_t *)(pd + 1);
     for (uint32_t i = 0u; i < pd->write_count; i++) {
+        if (ents[i].desc_type == VK_DT_INPUT_ATTACHMENT &&
+            vk_pass_hazards_is_fused_input(c->ps->d.hazards, ents[i].slot)) {
+            continue;
+        }
         if (ents[i].slot != 0u &&
             (vk_dt_is_sampled_image(ents[i].desc_type) ||
              ents[i].desc_type == VK_DT_INPUT_ATTACHMENT ||
@@ -1553,8 +1559,16 @@ static int ps_scan_in_pass_cmd(vk_pass_prescan_t *ps, const vk_pass_prescan_in_t
         }
         return 2;
     }
+    if (sh->op == VK_CMD_NEXT_SUBPASS_HOST) {
+        if (in_first_pass && sim->fused_next_rem > 0u) {
+            sim->fused_next_rem--;
+            out->dcopy_draws = 99u;
+            return 0;
+        }
+        return 1;
+    }
     if (sh->op == VK_CMD_BEGIN_PASS || sh->op == VK_CMD_BEGIN_RP_HOST ||
-        sh->op == VK_CMD_NEXT_SUBPASS_HOST || sh->op == VK_CMD_BEGIN_RENDERING_HOST) {
+        sh->op == VK_CMD_BEGIN_RENDERING_HOST) {
         return 1;
     }
     if (sh->op == VK_CMD_SET_PASS_EXT) {

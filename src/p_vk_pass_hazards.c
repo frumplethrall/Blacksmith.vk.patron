@@ -46,6 +46,8 @@ struct vk_pass_hazards {
     uint32_t st_clears_folded;
     uint32_t nobar_passes;
     uint32_t nobar_comp_dispatches;
+    uint32_t fused_in_vtex[BS_CORE_MAX_COLOR_ATTS];
+    uint32_t fused_in_cnt;
 };
 
 static uint32_t hz_resolved_phys(const vk_pass_hazards_t *hz, uint32_t vtex_id) {
@@ -90,6 +92,7 @@ typedef struct hz_ds_read_ctx {
 
 static int hz_mark_ds_reads_cb(const vk_desc_bind_info_t *b, void *user_ctx) {
     hz_ds_read_ctx_t *rc = (hz_ds_read_ctx_t *)user_ctx;
+    if (b->desc_type == VK_DT_INPUT_ATTACHMENT && vk_pass_hazards_is_fused_input(rc->hz, b->slot)) return 0;
     if (b->slot != 0u &&
         (vk_dt_is_sampled_image(b->desc_type) ||
          b->desc_type == VK_DT_INPUT_ATTACHMENT ||
@@ -102,6 +105,7 @@ static int hz_mark_ds_reads_cb(const vk_desc_bind_info_t *b, void *user_ctx) {
 static int hz_ds_has_dirty_tex_cb(const vk_desc_bind_info_t *b, void *user_ctx) {
     const vk_pass_hazards_t *hz = (const vk_pass_hazards_t *)user_ctx;
     if (b->desc_type == VK_DT_STORAGE_IMAGE) return 1;
+    if (b->desc_type == VK_DT_INPUT_ATTACHMENT && vk_pass_hazards_is_fused_input(hz, b->slot)) return 0;
     if (b->slot != 0u &&
         (vk_dt_is_sampled_image(b->desc_type) ||
          b->desc_type == VK_DT_INPUT_ATTACHMENT)) {
@@ -136,6 +140,7 @@ void vk_pass_hazards_reset_frame(vk_pass_hazards_t *hz) {
     vk_pass_hazards_clear_dirty(hz);
     hz->render_pending_for_comp  = 0u;
     hz->render_used_raw_indirect = 0u;
+    hz->fused_in_cnt             = 0u;
 }
 
 void vk_pass_hazards_clear_dirty(vk_pass_hazards_t *hz) {
@@ -250,6 +255,27 @@ int vk_pass_hazards_mask_test(const vk_hazard_read_mask_t *mask, uint32_t phys_s
     if (mask->t2_overflow) return 1;
     for (uint32_t i = 0u; i < mask->t2_cnt; i++) {
         if (mask->t2_slots[i] == phys_slot) return 1;
+    }
+    return 0;
+}
+
+void vk_pass_hazards_set_fused_inputs(vk_pass_hazards_t *hz, const uint32_t *vtex_slots, uint32_t count) {
+    if (!hz) return;
+    uint32_t n = (vtex_slots && count > 0u) ? ((count <= BS_CORE_MAX_COLOR_ATTS) ? count : BS_CORE_MAX_COLOR_ATTS) : 0u;
+    hz->fused_in_cnt = n;
+    for (uint32_t i = 0u; i < n; i++) hz->fused_in_vtex[i] = vtex_slots[i];
+}
+
+int vk_pass_hazards_is_fused_input(const vk_pass_hazards_t *hz, uint32_t vtex_id) {
+    if (!hz || vtex_id == 0u || hz->fused_in_cnt == 0u) return 0;
+    uint32_t root = p_vk_images_root_image(hz->tex, vtex_id);
+    uint32_t phys = hz_resolved_phys(hz, vtex_id);
+    for (uint32_t i = 0u; i < hz->fused_in_cnt; i++) {
+        uint32_t fv = hz->fused_in_vtex[i];
+        if (fv == vtex_id || (root != 0u && fv == root)) return 1;
+        uint32_t froot = p_vk_images_root_image(hz->tex, fv);
+        if (froot != 0u && (froot == vtex_id || froot == root)) return 1;
+        if (phys != 0u && hz_resolved_phys(hz, fv) == phys) return 1;
     }
     return 0;
 }
