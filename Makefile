@@ -179,6 +179,30 @@ test: all
 	$(BS_CC) $(BS_HOST_CFLAGS) -Iinclude -Itests -Ikit_spirv -c tests/test_vk_rt_opt_gpu.c -o $(OBJ)/test_vk_rt_opt_gpu.o
 	$(BS_CXX) -arch arm64 $(OBJ)/test_vk_rt_opt_gpu.o $(OBJ)/test_vk_test_harness.o $(VK_OBJS) $(LIB_KIT) $(BS_HOST_LDFLAGS) -o $(BUILD)/test_vk_rt_opt_gpu
 	BS_CORE_STRICT=1 BLACKSMITH_VK_STRICT=1 MTL_DEBUG_LAYER=1 $(BUILD)/test_vk_rt_opt_gpu
+	$(BS_CC) $(BS_HOST_CFLAGS) -Iinclude -Itests -c tests/test_vk_tex_policy_gpu.c -o $(OBJ)/test_vk_tex_policy_gpu.o
+	$(BS_CXX) -arch arm64 $(OBJ)/test_vk_tex_policy_gpu.o $(OBJ)/test_vk_test_harness.o $(VK_OBJS) $(LIB_KIT) $(BS_HOST_LDFLAGS) -o $(BUILD)/test_vk_tex_policy_gpu
+	BS_CORE_STRICT=1 BLACKSMITH_VK_STRICT=1 MTL_DEBUG_LAYER=1 $(BUILD)/test_vk_tex_policy_gpu
+	$(BS_CC) $(BS_HOST_CFLAGS) -Iinclude -Itests -c tests/test_vk_heap_alias_gpu.c -o $(OBJ)/test_vk_heap_alias_gpu.o
+	$(BS_CXX) -arch arm64 $(OBJ)/test_vk_heap_alias_gpu.o $(OBJ)/test_vk_test_harness.o $(VK_OBJS) $(LIB_KIT) $(BS_HOST_LDFLAGS) -o $(BUILD)/test_vk_heap_alias_gpu
+	BS_CORE_STRICT=1 BLACKSMITH_VK_STRICT=1 MTL_DEBUG_LAYER=1 $(BUILD)/test_vk_heap_alias_gpu
+	$(BS_CC) $(BS_HOST_CFLAGS) -Iinclude -Itests -c tests/test_vk_pass_fusion_gpu.c -o $(OBJ)/test_vk_pass_fusion_gpu.o
+	$(BS_CXX) -arch arm64 $(OBJ)/test_vk_pass_fusion_gpu.o $(OBJ)/test_vk_test_harness.o $(VK_OBJS) $(LIB_KIT) $(BS_HOST_LDFLAGS) -o $(BUILD)/test_vk_pass_fusion_gpu
+	BS_CORE_STRICT=1 BLACKSMITH_VK_STRICT=1 MTL_DEBUG_LAYER=1 $(BUILD)/test_vk_pass_fusion_gpu
+	$(BS_CC) $(BS_HOST_CFLAGS) -Iinclude -Itests -c tests/test_vk_parallel_stitch_gpu.c -o $(OBJ)/test_vk_parallel_stitch_gpu.o
+	$(BS_CXX) -arch arm64 $(OBJ)/test_vk_parallel_stitch_gpu.o $(OBJ)/test_vk_test_harness.o $(VK_OBJS) $(LIB_KIT) $(BS_HOST_LDFLAGS) -o $(BUILD)/test_vk_parallel_stitch_gpu
+	BS_CORE_STRICT=1 BLACKSMITH_VK_STRICT=1 MTL_DEBUG_LAYER=1 $(BUILD)/test_vk_parallel_stitch_gpu
+	$(BS_CC) $(BS_HOST_CFLAGS) -Iinclude -Itests -c tests/test_vk_hsr_deferred_gpu.c -o $(OBJ)/test_vk_hsr_deferred_gpu.o
+	$(BS_CXX) -arch arm64 $(OBJ)/test_vk_hsr_deferred_gpu.o $(OBJ)/test_vk_test_harness.o $(VK_OBJS) $(LIB_KIT) $(BS_HOST_LDFLAGS) -o $(BUILD)/test_vk_hsr_deferred_gpu
+	BS_CORE_STRICT=1 BLACKSMITH_VK_STRICT=1 MTL_DEBUG_LAYER=1 $(BUILD)/test_vk_hsr_deferred_gpu
+	$(BS_CC) $(BS_HOST_CFLAGS) -Iinclude -Itests -Ikit_spirv -c tests/test_vk_upload_policy_gpu.c -o $(OBJ)/test_vk_upload_policy_gpu.o
+	$(BS_CXX) -arch arm64 $(OBJ)/test_vk_upload_policy_gpu.o $(OBJ)/test_vk_test_harness.o $(VK_OBJS) $(LIB_KIT) $(BS_HOST_LDFLAGS) -o $(BUILD)/test_vk_upload_policy_gpu
+	BS_CORE_STRICT=1 BLACKSMITH_VK_STRICT=1 MTL_DEBUG_LAYER=1 $(BUILD)/test_vk_upload_policy_gpu
+	$(BS_CC) $(BS_HOST_CFLAGS) -Iinclude -Itests -Ikit_spirv -c tests/test_vk_mrt_discard_gpu.c -o $(OBJ)/test_vk_mrt_discard_gpu.o
+	$(BS_CXX) -arch arm64 $(OBJ)/test_vk_mrt_discard_gpu.o $(OBJ)/test_vk_test_harness.o $(VK_OBJS) $(LIB_KIT) $(BS_HOST_LDFLAGS) -o $(BUILD)/test_vk_mrt_discard_gpu
+	BS_CORE_STRICT=1 BLACKSMITH_VK_STRICT=1 MTL_DEBUG_LAYER=1 $(BUILD)/test_vk_mrt_discard_gpu
+	$(BS_CC) $(BS_HOST_CFLAGS) -Iinclude -Itests -c tests/test_vk_midframe_commit_gpu.c -o $(OBJ)/test_vk_midframe_commit_gpu.o
+	$(BS_CXX) -arch arm64 $(OBJ)/test_vk_midframe_commit_gpu.o $(OBJ)/test_vk_test_harness.o $(VK_OBJS) $(LIB_KIT) $(BS_HOST_LDFLAGS) -o $(BUILD)/test_vk_midframe_commit_gpu
+	BS_CORE_STRICT=1 BLACKSMITH_VK_STRICT=1 MTL_DEBUG_LAYER=1 $(BUILD)/test_vk_midframe_commit_gpu
 	$(BS_CC) $(BS_HOST_CFLAGS) -Iinclude -I$(VULKAN_SDK_ROOT)/include tests/test_p_vk_khronos_bridge_gpu.c $(BS_HOST_LDFLAGS) -o $(BUILD)/test_p_vk_khronos_bridge_gpu
 	@if [ -f "$(BS_SDK_KH_LIB)" ] || ( [ -n "$$BLACKSMITH_VK_KHRONOS_LIB" ] && [ -f "$$BLACKSMITH_VK_KHRONOS_LIB" ] ); then \
 	  BS_CORE_STRICT=1 BLACKSMITH_VK_STRICT=1 MTL_DEBUG_LAYER=1 $(BUILD)/test_p_vk_khronos_bridge_gpu $(CURDIR)/$(BUNDLE); \
