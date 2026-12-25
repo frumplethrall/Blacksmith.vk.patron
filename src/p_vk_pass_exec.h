@@ -141,8 +141,7 @@ void vk_pass_exec_reopen_after_ring_flush(vk_pass_exec_t *pe, vk_gfx_state_t *st
 /* Pass-format PSO compatibility & viewport/raster state emitters */
 int  vk_pass_exec_pso_matches_pass(const vk_pass_exec_t *pe, uint32_t base_slot, uint8_t vp_neg);
 int  vk_pass_exec_resolve_compat_pso(const vk_pass_exec_t *pe, uint32_t base_slot, uint32_t base_gen,
-                                     uint8_t vp_neg, uint32_t *out_slot, uint32_t *out_gen,
-                                     uint32_t *out_standin);
+                                     uint8_t vp_neg, bs_core_set_pso_t *out_pso);
 void vk_pass_exec_set_viewports(const vk_pass_exec_t *pe, vk_gfx_state_t *st,
                                 const vk_cmd_viewport_t *c, uint32_t pkt_size,
                                 uint8_t *out_vp_neg_changed);

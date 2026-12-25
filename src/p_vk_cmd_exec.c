@@ -953,9 +953,8 @@ static void ce_exec_bind_pipe(vk_cmd_exec_t *ce, const vk_cmd_bind_pipe_t *c) {
     }
     uint32_t rmask = ce_bind_pipe_apply_raster_vp(ce, &hg) | ((prev_wl != ce->gfx.cur_wide_line) ? BS_CORE_RASTER_FILL_MODE_BIT : 0u);
     if (vk_pass_exec_is_in_pass(ce->d.pass_exec)) {
-        uint32_t ps = phys_pso, pg = eff_pso_gen, si = 0u;
-        vk_pass_exec_resolve_compat_pso(ce->d.pass_exec, ps, pg, ce->gfx.cur_vp_neg, &ps, &pg, &si);
-        bs_core_set_pso_t pso = { ps, pg, si, si ? 1u : 0u };
+        bs_core_set_pso_t pso;
+        vk_pass_exec_resolve_compat_pso(ce->d.pass_exec, phys_pso, eff_pso_gen, ce->gfx.cur_vp_neg, &pso);
         ce_set_pso(ce, &pso);
         bs_core_set_ds_t ds = { ds_slot, ds_gen, ce->gfx.cur_stencil_ref, 0u };
         ce_set_ds(ce, &ds);
@@ -1159,9 +1158,8 @@ static void ce_exec_set_viewport(vk_cmd_exec_t *ce, const vk_cmd_viewport_t *c, 
     if (ce->gfx.cur_vgpso_id != 0u && vp_neg_chg) {
         p_vk_gfx_pipes_ensure_gpso(ce->d.pso, ce->gfx.cur_vgpso_id, &ce->gfx.cur_pso_slot, &ce->gfx.cur_pso_gen);
         if (vk_pass_exec_is_in_pass(ce->d.pass_exec) && !vk_pass_exec_is_pso_pending(ce->d.pass_exec)) {
-            uint32_t ps = ce->gfx.cur_pso_slot, pg = ce->gfx.cur_pso_gen, si = 0u;
-            vk_pass_exec_resolve_compat_pso(ce->d.pass_exec, ps, pg, ce->gfx.cur_vp_neg, &ps, &pg, &si);
-            bs_core_set_pso_t pso = { ps, pg, si, si ? 1u : 0u };
+            bs_core_set_pso_t pso;
+            vk_pass_exec_resolve_compat_pso(ce->d.pass_exec, ce->gfx.cur_pso_slot, ce->gfx.cur_pso_gen, ce->gfx.cur_vp_neg, &pso);
             ce_set_pso(ce, &pso);
         }
     }

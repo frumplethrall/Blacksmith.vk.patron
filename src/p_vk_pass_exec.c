@@ -493,26 +493,20 @@ int vk_pass_exec_pso_matches_pass(const vk_pass_exec_t *pe, uint32_t base_slot, 
 }
 
 int vk_pass_exec_resolve_compat_pso(const vk_pass_exec_t *pe, uint32_t base_slot, uint32_t base_gen,
-                                    uint8_t vp_neg, uint32_t *out_slot, uint32_t *out_gen,
-                                    uint32_t *out_standin) {
-    if (!pe || !pe->in_pass) { *out_slot = base_slot; *out_gen = base_gen; if (out_standin) *out_standin = 0u; return 1; }
+                                    uint8_t vp_neg, bs_core_set_pso_t *out_pso) {
+    if (!out_pso) return 0;
+    if (!pe || !pe->in_pass) { *out_pso = (bs_core_set_pso_t){ base_slot, base_gen, 0u, 0u }; return 1; }
     vk_pso_pass_fmt_t pf;
     pe_fill_pass_fmt(pe, vp_neg, &pf);
-    bs_core_set_pso_t pso;
-    int rc = p_vk_gfx_pipes_resolve_pass_compat(pe->d.pso, base_slot, base_gen, &pf, &pso);
-    *out_slot = pso.pso_slot;
-    *out_gen  = pso.pso_gen;
-    if (out_standin) *out_standin = pso.stand_in_pso_slot;
-    return rc;
+    return p_vk_gfx_pipes_resolve_pass_compat(pe->d.pso, base_slot, base_gen, &pf, out_pso);
 }
 
 void vk_pass_exec_flush_pending_pso(vk_pass_exec_t *pe, const vk_gfx_state_t *st) {
     if (!pe || !st || !pe->pass_pso_pending) return;
     pe->pass_pso_pending = 0u;
     if (!pe->in_pass || st->cur_pso_slot == 0u) return;
-    uint32_t ps = st->cur_pso_slot, pg = st->cur_pso_gen, si = 0u;
-    vk_pass_exec_resolve_compat_pso(pe, ps, pg, st->cur_vp_neg, &ps, &pg, &si);
-    bs_core_set_pso_t pso = { ps, pg, si, si ? 1u : 0u };
+    bs_core_set_pso_t pso;
+    vk_pass_exec_resolve_compat_pso(pe, st->cur_pso_slot, st->cur_pso_gen, st->cur_vp_neg, &pso);
     vk_pass_exec_set_pso(pe, &pso);
 }
 
@@ -594,9 +588,8 @@ static void pe_rebind_gfx_state(vk_pass_exec_t *pe, vk_gfx_state_t *st,
                                 int eager_compat_pso, int rebind_push_and_vbs) {
     if (st->cur_pso_slot != 0u) {
         if (eager_compat_pso) {
-            uint32_t ps = st->cur_pso_slot, pg = st->cur_pso_gen, si = 0u;
-            vk_pass_exec_resolve_compat_pso(pe, ps, pg, st->cur_vp_neg, &ps, &pg, &si);
-            bs_core_set_pso_t pso = { ps, pg, si, si ? 1u : 0u };
+            bs_core_set_pso_t pso;
+            vk_pass_exec_resolve_compat_pso(pe, st->cur_pso_slot, st->cur_pso_gen, st->cur_vp_neg, &pso);
             vk_pass_exec_set_pso(pe, &pso);
         } else if (vk_pass_exec_pso_matches_pass(pe, st->cur_pso_slot, st->cur_vp_neg)) {
             pe->pass_pso_pending = 0u;
@@ -943,9 +936,8 @@ void vk_pass_exec_clear_att(vk_pass_exec_t *pe, vk_gfx_state_t *st, const vk_cmd
         p_vk_shader_sched_emit_push_const(pe->d.comp, pe->d.frame, pe_enc(pe), st->push_buf, st->push_len);
     }
     if (st->cur_pso_slot != 0u && !pe->pass_pso_pending) {
-        uint32_t ps = st->cur_pso_slot, pg = st->cur_pso_gen, si = 0u;
-        vk_pass_exec_resolve_compat_pso(pe, ps, pg, st->cur_vp_neg, &ps, &pg, &si);
-        bs_core_set_pso_t rpso = { ps, pg, si, si ? 1u : 0u };
+        bs_core_set_pso_t rpso;
+        vk_pass_exec_resolve_compat_pso(pe, st->cur_pso_slot, st->cur_pso_gen, st->cur_vp_neg, &rpso);
         vk_pass_exec_set_pso(pe, &rpso);
     } else {
         pe->active_pso_id = prev_pso;
