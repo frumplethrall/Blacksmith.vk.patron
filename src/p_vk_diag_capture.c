@@ -105,6 +105,7 @@ struct vk_diag_capture {
     uint32_t        cap_end_flip;
     uint32_t        live_seq;
     uint32_t        live_req_pending;
+    uint64_t        last_trig_poll_ns;
     uint32_t        bundle_cap_active;
     bs_os_file_t           *cap_fp;
 
@@ -1655,8 +1656,16 @@ void vk_diag_capture_on_present(vk_diag_capture_t *dc, uint32_t flip_seq, uint32
 
     uint32_t next_flip   = flip_seq + 1u;
     uint32_t second_flip = dc->target_flip ? (dc->target_flip + VK_DIAG_SECOND_FLIP_DELTA) : 0u;
-    int trig_req  = (__atomic_exchange_n(&dc->live_req_pending, 0u, __ATOMIC_ACQ_REL) != 0u);
-    int trig_file = bs_os_path_exists(dc->live_trigger_path);
+    int trig_req  = (__builtin_expect(__atomic_load_n(&dc->live_req_pending, __ATOMIC_ACQUIRE) != 0u, 0) &&
+                     __atomic_exchange_n(&dc->live_req_pending, 0u, __ATOMIC_ACQ_REL) != 0u);
+    int trig_file = 0;
+    if (!trig_req) {
+        uint64_t now_ns = bs_os_uptime_ns();
+        if (now_ns - dc->last_trig_poll_ns >= 250000000ull) {
+            dc->last_trig_poll_ns = now_ns;
+            trig_file = bs_os_path_exists(dc->live_trigger_path);
+        }
+    }
     if (trig_req || trig_file) {
         if (trig_file) (void)bs_os_unlink(dc->live_trigger_path);
         const diag_arm_spec_t sp = { DIAG_CAP_LIVE, "live", "LIVE", next_flip, next_flip, prev_draws, width, height };
