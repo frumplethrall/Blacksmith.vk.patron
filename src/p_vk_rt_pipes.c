@@ -88,6 +88,8 @@ struct p_vk_rt_pipes {
     vk_id_pool_t         *bin_pool;
     vk_id_pool_t         *vft_pool;
     vk_id_pool_t         *cpso_pool;
+    vk_id_pool_t         *rt_pso_pool;
+    vk_id_pool_t         *as_pool;
     uint32_t             *bin_gens;
     uint32_t             *bin_refs;
     uint32_t             *vft_gens;
@@ -262,16 +264,20 @@ p_vk_rt_pipes_t *p_vk_rt_pipes_create(const p_vk_rt_pipes_deps_t *deps) {
     vk_id_pool_cfg_t bin_cfg  = { P_VK_SLOT_RT_BIN_BASE, P_VK_SLOT_RT_BIN_MAX + 1u, P_VK_SLOT_RT_BIN_MAX + 1u, 0u, 0u };
     vk_id_pool_cfg_t vft_cfg  = { P_VK_SLOT_RT_VFT_BASE, P_VK_SLOT_RT_VFT_MAX + 1u, P_VK_SLOT_RT_VFT_MAX + 1u, 0u, 0u };
     vk_id_pool_cfg_t cpso_cfg = { VK_INT_RT_CPSO_BASE,    VK_INT_RT_CPSO_MAX + 1u,    VK_INT_RT_CPSO_MAX + 1u,    0u, 0u };
-    rt->bin_pool  = vk_id_pool_create(&bin_cfg);
-    rt->vft_pool  = vk_id_pool_create(&vft_cfg);
-    rt->cpso_pool = vk_id_pool_create(&cpso_cfg);
+    vk_id_pool_cfg_t rpso_cfg = { 1u, VK_MAX_HOST_RT_PSO, VK_MAX_HOST_RT_PSO, 0u, 0u };
+    vk_id_pool_cfg_t as_cfg   = { 1u, VK_INT_RT_AS_MAP_SLOTS, VK_INT_RT_AS_MAP_SLOTS, 0u, 0u };
+    rt->bin_pool    = vk_id_pool_create(&bin_cfg);
+    rt->vft_pool    = vk_id_pool_create(&vft_cfg);
+    rt->cpso_pool   = vk_id_pool_create(&cpso_cfg);
+    rt->rt_pso_pool = vk_id_pool_create(&rpso_cfg);
+    rt->as_pool     = vk_id_pool_create_gen(&as_cfg);
     rt->bin_gens  = (uint32_t *)bs_mem_host_calloc(mem, P_VK_SLOT_BINFUNC_CAP, sizeof(uint32_t));
     rt->bin_refs  = (uint32_t *)bs_mem_host_calloc(mem, P_VK_SLOT_BINFUNC_CAP, sizeof(uint32_t));
     rt->vft_gens  = (uint32_t *)bs_mem_host_calloc(mem, P_VK_SLOT_VFT_CAP, sizeof(uint32_t));
     rt->cpso_gens = (uint32_t *)bs_mem_host_calloc(mem, VK_INT_RT_CPSO_MAX + 1u, sizeof(uint32_t));
     rt->pipes     = (vk_host_rt_pipe_t *)bs_mem_host_calloc(mem, VK_MAX_HOST_RT_PSO, sizeof(vk_host_rt_pipe_t));
     rt->serial    = p_vk_rt_serial_create(mem);
-    if (!rt->bin_pool || !rt->vft_pool || !rt->cpso_pool || !rt->serial ||
+    if (!rt->bin_pool || !rt->vft_pool || !rt->cpso_pool || !rt->rt_pso_pool || !rt->as_pool || !rt->serial ||
         !rt->bin_gens || !rt->bin_refs || !rt->vft_gens || !rt->cpso_gens || !rt->pipes) {
         p_vk_rt_pipes_destroy(rt);
         return NULL;
@@ -331,6 +337,8 @@ void p_vk_rt_pipes_destroy(p_vk_rt_pipes_t *rt) {
     vk_id_pool_destroy(rt->bin_pool);
     vk_id_pool_destroy(rt->vft_pool);
     vk_id_pool_destroy(rt->cpso_pool);
+    vk_id_pool_destroy(rt->rt_pso_pool);
+    vk_id_pool_destroy(rt->as_pool);
     bs_mem_host_free(mem, rt->bin_gens);
     bs_mem_host_free(mem, rt->bin_refs);
     bs_mem_host_free(mem, rt->vft_gens);
@@ -377,12 +385,24 @@ static void rt_meta_clear(p_vk_rt_pipes_t *rt, uint32_t slot) {
     (void)bs_mem_zero(rt->mem, m, sizeof(*m));
 }
 
+uint32_t p_vk_rt_pipes_alloc_as_id(p_vk_rt_pipes_t *rt, uint32_t *out_gen) {
+    if (out_gen) *out_gen = 0u;
+    if (!rt || !rt->as_pool) return 0u;
+    return vk_id_pool_alloc_gen(rt->as_pool, NULL, NULL, out_gen);
+}
+
+void p_vk_rt_pipes_free_as_id(p_vk_rt_pipes_t *rt, uint32_t slot, uint32_t gen) {
+    if (!rt || !rt->as_pool) return;
+    vk_id_pool_free_gen(rt->as_pool, slot, gen);
+}
+
 void p_vk_rt_pipes_set_as(p_vk_rt_pipes_t *rt, uint32_t slot, uint32_t gen,
                            bs_as_id as_id, uint64_t gpu_id,
                            uint64_t byte_size, uint8_t is_tlas_hint) {
     if (!rt || slot == 0u || slot >= VK_INT_RT_AS_MAP_SLOTS) return;
     if (BS_AS_ID_IS_VALID(as_id) || gpu_id != 0ull) {
         if (!rt_ensure_as_tables(rt)) return;
+        if (rt->as_pool) (void)vk_id_pool_claim(rt->as_pool, slot);
         if (gen != 0u && gen < rt->as_gens[slot]) return;
         rt_meta_clear(rt, slot);
         rt->as_gens[slot]              = gen ? gen : 1u;
@@ -1326,6 +1346,11 @@ static void rt_append_pipe_libs(p_vk_rt_pipes_t *rt, const uint32_t *lib_ids, ui
     }
 }
 
+uint32_t p_vk_rt_pipes_alloc_pipe_id(p_vk_rt_pipes_t *rt) {
+    if (!rt || !rt->rt_pso_pool) return 0u;
+    return vk_id_pool_alloc(rt->rt_pso_pool, NULL, NULL);
+}
+
 int p_vk_rt_pipes_create_pipe(p_vk_rt_pipes_t *rt, const vk_create_rt_pipe_pkt_t *pkt) {
     if (!rt || !pkt || !rt->pipes || !rt->d.pipes || !rt->d.uma_ptr ||
         pkt->vrt_id == 0u || pkt->vrt_id >= VK_MAX_HOST_RT_PSO ||
@@ -1349,7 +1374,9 @@ int p_vk_rt_pipes_create_pipe(p_vk_rt_pipes_t *rt, const vk_create_rt_pipe_pkt_t
     }
     if (!is_lib && (tot_sc == 0u || tot_gc == 0u)) return BS_FORGE_ERR_INVALID;
 
-    p_vk_rt_pipes_destroy_pipe(rt, pkt->vrt_id);
+    if (rt->rt_pso_pool) (void)vk_id_pool_claim(rt->rt_pso_pool, pkt->vrt_id);
+    if (rt->cur_vrt_id == pkt->vrt_id) rt->cur_vrt_id = 0u;
+    rt_release_pipe_entry(rt, &rt->pipes[pkt->vrt_id], rt_frame_n(rt) + VK_RETIRE_FRAME_MARGIN);
 
     vk_host_rt_pipe_t np;
     (void)bs_mem_zero(rt->mem, &np, sizeof(np));
@@ -1464,6 +1491,7 @@ void p_vk_rt_pipes_destroy_pipe(p_vk_rt_pipes_t *rt, uint32_t vrt_id) {
     if (!rt || !rt->pipes || vrt_id == 0u || vrt_id >= VK_MAX_HOST_RT_PSO) return;
     if (rt->cur_vrt_id == vrt_id) rt->cur_vrt_id = 0u;
     rt_release_pipe_entry(rt, &rt->pipes[vrt_id], rt_frame_n(rt) + VK_RETIRE_FRAME_MARGIN);
+    if (rt->rt_pso_pool) vk_id_pool_free(rt->rt_pso_pool, vrt_id);
 }
 
 int p_vk_rt_pipes_get_group_handles(const p_vk_rt_pipes_t *rt, uint32_t vrt_id,

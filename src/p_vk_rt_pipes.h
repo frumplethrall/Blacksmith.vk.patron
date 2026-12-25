@@ -66,6 +66,8 @@ p_vk_rt_pipes_t *p_vk_rt_pipes_create(const p_vk_rt_pipes_deps_t *deps);
 void              p_vk_rt_pipes_destroy(p_vk_rt_pipes_t *rt);
 
 /* Acceleration-structure Option A bs_as_id + Metal gpuResourceID tracking & build/op execution. */
+uint32_t p_vk_rt_pipes_alloc_as_id(p_vk_rt_pipes_t *rt, uint32_t *out_gen);
+void     p_vk_rt_pipes_free_as_id(p_vk_rt_pipes_t *rt, uint32_t slot, uint32_t gen);
 void     p_vk_rt_pipes_set_as(p_vk_rt_pipes_t *rt, uint32_t slot, uint32_t gen,
                                bs_as_id as_id, uint64_t gpu_id,
                                uint64_t byte_size, uint8_t is_tlas_hint);
@@ -77,6 +79,7 @@ void     p_vk_rt_pipes_resolve_build_ids(const p_vk_rt_pipes_t *rt,
 void     p_vk_rt_pipes_exec_as_op(p_vk_rt_pipes_t *rt, const vk_cmd_rt_op_t *c);
 
 /* VK_KHR_ray_tracing_pipeline lifecycle, SBT handles, binding & trace dispatch. */
+uint32_t p_vk_rt_pipes_alloc_pipe_id(p_vk_rt_pipes_t *rt);
 int  p_vk_rt_pipes_create_pipe(p_vk_rt_pipes_t *rt, const vk_create_rt_pipe_pkt_t *pkt);
 void p_vk_rt_pipes_destroy_pipe(p_vk_rt_pipes_t *rt, uint32_t vrt_id);
 int  p_vk_rt_pipes_get_group_handles(const p_vk_rt_pipes_t *rt, uint32_t vrt_id,

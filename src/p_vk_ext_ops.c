@@ -498,12 +498,15 @@ static void ec_handle_rt_ctrl(p_vk_ext_ops_t *ec, const void *body, uint32_t bod
             }
             break;
         case VK_RT_CTRL_DESTROY_AS:
-            if (ec->d.rt_mgr && rs && rs->vt && rs->vt->destroy_as) {
-                bs_as_id as_id = p_vk_rt_pipes_resolve_as(ec->d.rt_mgr, p.slot, p.gen);
-                if (BS_AS_ID_IS_VALID(as_id)) {
-                    p_vk_rt_pipes_set_as(ec->d.rt_mgr, p.slot, p.gen, (bs_as_id){ 0ull }, 0ull, 0ull, 0u);
-                    rs->vt->destroy_as(rs->res, as_id, ec_retire_frame_n(ec));
+            if (ec->d.rt_mgr) {
+                if (rs && rs->vt && rs->vt->destroy_as) {
+                    bs_as_id as_id = p_vk_rt_pipes_resolve_as(ec->d.rt_mgr, p.slot, p.gen);
+                    if (BS_AS_ID_IS_VALID(as_id)) {
+                        p_vk_rt_pipes_set_as(ec->d.rt_mgr, p.slot, p.gen, (bs_as_id){ 0ull }, 0ull, 0ull, 0u);
+                        rs->vt->destroy_as(rs->res, as_id, ec_retire_frame_n(ec));
+                    }
                 }
+                p_vk_rt_pipes_free_as_id(ec->d.rt_mgr, p.slot, p.gen);
             }
             break;
         case VK_RT_CTRL_DESTROY_ISECT:
