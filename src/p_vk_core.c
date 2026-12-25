@@ -85,7 +85,7 @@ enum vk_async_job_kind {
 typedef struct vk_subsys_cfg {
     int      ir_cache, spec_ubo, tbdr_opt, strict_sync, strict_mode, standin_pso;
     int      air_stats, air_trace, no_link_opt, rg_stats, compile_timing, auto_pyramid;
-    int      shader_log, fake_nv, enable_dlss, no_argbuf, async_submit, config_dump, enable_gputrace;
+    int      shader_log, fake_nv, enable_dlss, no_argbuf, async_submit, config_dump, enable_gputrace, lossy_tex;
     uint32_t cap_target_flip;
     uint32_t inspect_flip;
     uint32_t ir_ring_mb;
@@ -153,8 +153,14 @@ typedef struct vk_subsys_ctx {
     bs_anvil_t                   *rg;
     bs_anvil_stream_t            *anvil_stream;
     bs_tongs_t                   *tongs;
-    bs_forge_frame_contract_v1_t   frame;
-    bs_forge_binding_contract_v1_t binding;
+    bs_forge_frame_contract_v1_t          frame;
+    const bs_forge_frame_tex_policy_v1_t   *tex_policy;
+    const bs_forge_frame_heap_alias_v1_t     *heap_alias;
+    const bs_forge_frame_pass_fusion_v1_t    *pass_fusion;
+    const bs_forge_frame_stream_stitch_v1_t  *stream_stitch;
+    const bs_forge_frame_hsr_deferred_v1_t   *hsr_def;
+    const bs_forge_frame_upload_policy_v1_t  *upload_policy;
+    bs_forge_binding_contract_v1_t            binding;
     bs_forge_shader_contract_v1_t  shader_vt;
 
     /* Shared Volumetric Cast plugged onto Anvil (3D/2D BC BLOCK_TEXEL_VIEW_COMPATIBLE shadow volumes) */
@@ -466,6 +472,7 @@ static const bs_forge_env_spec_t kVkCfgSpecs[] = {
     VK_CFG_SPEC("MTLF_VK_SYNC_SUBMIT",         BS_FORGE_ENV_BOOL_INV, async_submit,    0u,  0u,   NULL),
     VK_CFG_SPEC("MTLF_VK_CONFIG_DUMP",         BS_FORGE_ENV_BOOL,     config_dump,     0u,  0u,   NULL),
     VK_CFG_SPEC("MTLF_VK_GPUTRACE",            BS_FORGE_ENV_BOOL,     enable_gputrace, 0u,  0u,   NULL),
+    VK_CFG_SPEC("BLACKSMITH_VK_LOSSY_TEX",     BS_FORGE_ENV_BOOL,     lossy_tex,       0u,  0u,   NULL),
     VK_CFG_SPEC("MTLF_VK_CAPTURE_FLIP",        BS_FORGE_ENV_U32,      cap_target_flip, 0u,  0u,   NULL),
     VK_CFG_SPEC("MTLF_VK_INSPECT_FRAME",       BS_FORGE_ENV_U32,      inspect_flip,    0u,  0u,   NULL),
     VK_CFG_SPEC("MTLF_VK_IR_RING_MB",          BS_FORGE_ENV_U32,      ir_ring_mb,      128u, 512u, NULL),
@@ -698,6 +705,9 @@ static int vk_pr_has_primary_begun_cb(void *cb_ctx) {
     const vk_subsys_ctx_t *s = (const vk_subsys_ctx_t *)cb_ctx;
     return (s && s->primary_enc && s->enc_begun) ? 1 : 0;
 }
+static int vk_pr_has_uncommitted_work_cb(void *cb_ctx) {
+    return vk_has_uncommitted_work((const vk_subsys_ctx_t *)cb_ctx);
+}
 static struct bs_core_cmd_enc *vk_pr_take_primary_if_begun_cb(void *cb_ctx) {
     vk_subsys_ctx_t *s = (vk_subsys_ctx_t *)cb_ctx;
     if (!s || !s->primary_enc || !s->enc_begun) return NULL;
@@ -790,6 +800,12 @@ static int vk_init_core_and_engines(vk_subsys_ctx_t *s) {
         if (!s->pipes) return BS_FORGE_ERR_NOMEM;
     }
     bs_forge_frame_resolve_v1(&s->frame);
+    s->tex_policy    = bs_forge_frame_get_tex_policy_v1();
+    s->heap_alias    = bs_forge_frame_get_heap_alias_v1();
+    s->pass_fusion   = bs_forge_frame_get_pass_fusion_v1();
+    s->stream_stitch = bs_forge_frame_get_stream_stitch_v1();
+    s->hsr_def       = bs_forge_frame_get_hsr_deferred_v1();
+    s->upload_policy = bs_forge_frame_get_upload_policy_v1();
     if (bs_forge_binding_resolve_v1(&s->binding) != BS_FORGE_OK) return BS_FORGE_ERR_INVALID;
     if (bs_forge_shader_resolve_v1(&s->shader_vt) != BS_FORGE_OK) return BS_FORGE_ERR_INVALID;
     if (s->core_cmd && s->frame.enc_create) {
@@ -827,14 +843,19 @@ static int vk_init_core_and_engines(vk_subsys_ctx_t *s) {
 }
 
 static int vk_init_managers(vk_subsys_ctx_t *s) {
+    int allow_lossy = (s->cfg.lossy_tex &&
+                       ((s->core_hw_features & BS_CORE_HW_FEAT_LOSSY_COMPRESSION) != 0u) &&
+                       (!s->temper_svc || !s->temper_svc->vt || !s->temper_svc->vt->has_feature ||
+                        s->temper_svc->vt->has_feature(s->temper_svc->temper, BS_TEMPER_FEAT_LOSSY_COMPRESSION))) ? 1 : 0;
     p_vk_images_deps_t tdeps = {
-        s->sync_svc, s->res_svc, s->temper_svc, &s->frame, s->mm, s->rg, s->anvil_stream, s->vol, s->vol_vt,
-        (int)s->cfg.tbdr_opt, vk_tex_get_enc_cb, vk_pass_quiesce_cb, vk_tex_safe_retire_fn_cb, s, s->nibbler
+        s->sync_svc, s->res_svc, s->temper_svc, &s->frame, s->tex_policy, s->heap_alias, s->upload_policy,
+        s->mm, s->rg, s->anvil_stream, s->vol, s->vol_vt,
+        (int)s->cfg.tbdr_opt, allow_lossy, vk_tex_get_enc_cb, vk_pass_quiesce_cb, vk_tex_safe_retire_fn_cb, s, s->nibbler
     };
     s->tex = p_vk_images_create(&tdeps);
     if (!s->tex) return BS_FORGE_ERR_NOMEM;
     p_vk_images_set_bindless_retarget(s->tex, vk_tex_bindless_retarget_cb, s);
-    p_vk_renderpass_deps_t rdeps = { s->tex, vk_rp_get_swap_info_cb, s };
+    p_vk_renderpass_deps_t rdeps = { s->rg, s->hsr_def, s->tex, vk_rp_get_swap_info_cb, s };
     s->rp = p_vk_renderpass_create(&rdeps);
     if (!s->rp) return BS_FORGE_ERR_NOMEM;
     uint32_t ir_budget = (s->cfg.ir_ring_mb > 0u) ? (s->cfg.ir_ring_mb * 1024u * 1024u) : (64u * 1024u);
@@ -886,7 +907,7 @@ static int vk_init_exec_pipeline(vk_subsys_ctx_t *s) {
     vk_cmd_liveness_deps_t ldeps = { s->tex, s->desc, s->rp, s->pso, s->sync, s->nibbler };
     s->liveness = vk_cmd_liveness_create(&ldeps);
     p_vk_pass_sched_deps_t adeps = {
-        s->mm, s->rg, s->tex, s->desc, s->rp, s->pso, s->liveness, s->nibbler,
+        s->mm, s->rg, s->hsr_def, s->tex, s->desc, s->rp, s->pso, s->liveness, s->nibbler,
         vk_pso_get_swap_fmt_cb, vk_analysis_get_display_dim_cb, s
     };
     s->analysis = p_vk_pass_sched_create(&adeps);
@@ -927,7 +948,7 @@ static int vk_init_exec_pipeline(vk_subsys_ctx_t *s) {
     s->transfer = vk_transfer_exec_create(&txdeps);
     vk_device_query_deps_t dqdeps = {
         &s->frame, s->res_svc, s->temper_svc, s->mm,
-        s->pcache, s->sync, s->tex, s->comp, s->rp, s->desc, s->rt_mgr,
+        s->pcache, s->sync, s->tex, s->comp, s->rp, s->desc, s->pso, s->rt_mgr,
         s->core_caps_flags, s->uma_total_bytes, s->fake_nv,
         vk_dq_get_display_cb, vk_tx_uma_ptr_cb, vk_dq_emit_return_cb,
         vk_desc_get_frame_n_cb, vk_dq_commit_frame_cb, vk_dq_sync_commit_cb,
@@ -942,7 +963,7 @@ static int vk_init_exec_pipeline(vk_subsys_ctx_t *s) {
     s->prescan = vk_pass_prescan_create(&psdeps);
     if (!s->transfer || !s->query || !s->prescan) return BS_FORGE_ERR_NOMEM;
     vk_pass_exec_deps_t pedeps = {
-        &s->frame, &s->shader_vt, s->mm, s->pipes, s->rg, s->anvil_stream, s->vol, s->vol_vt,
+        &s->frame, s->pass_fusion, &s->shader_vt, s->mm, s->pipes, s->rg, s->anvil_stream, s->vol, s->vol_vt,
         s->tex, s->rp, s->desc, s->pso, s->comp, s->sync,
         s->liveness, s->analysis, s->hazards, s->prescan, s->diag, s->nibbler,
         s->cfg.strict_sync, s->cfg.tbdr_opt,
@@ -965,10 +986,11 @@ static int vk_init_exec_pipeline(vk_subsys_ctx_t *s) {
     s->cmd_exec = vk_cmd_exec_create(&cedeps);
     if (!s->pass_exec || !s->xfb || !s->cmd_exec) return BS_FORGE_ERR_NOMEM;
     vk_parallel_rec_deps_t prdeps = {
-        s->core_cmd, s->disp_svc, &s->frame, &s->shader_vt, s->mm, s->pipes, s->rg, s->tex, s->comp, s->desc, s->cmd_exec, s->nibbler,
+        s->core_cmd, s->disp_svc, &s->frame, s->stream_stitch, &s->shader_vt, s->mm, s->pipes, s->rg, s->tex, s->comp, s->desc, s->cmd_exec, s->nibbler,
         s->cfg.async_submit,
         vk_pr_lock_state_cb, vk_pr_unlock_state_cb, vk_desc_get_frame_n_cb,
         vk_pr_advance_frame_n_cb, vk_pr_get_rt_target_cb, vk_pr_has_primary_begun_cb,
+        vk_pr_has_uncommitted_work_cb,
         vk_pr_take_primary_if_begun_cb, vk_pr_mark_submits_pending_cb,
         vk_pr_swap_active_enc_cb, vk_pr_set_async_uma_override_cb,
         vk_on_record, vk_dq_commit_frame_cb, vk_record_present_wait_fn_cb, s
@@ -985,6 +1007,7 @@ static int vk_init_exec_pipeline(vk_subsys_ctx_t *s) {
 }
 
 static void vk_shutdown(void *ctx);
+static void vk_boot_default_ds(vk_subsys_ctx_t *s);
 
 static int vk_init(const bs_forge_services_v1_t *svc, void **out_ctx) {
     if (!svc || !out_ctx) return BS_FORGE_ERR_INVALID;
@@ -995,6 +1018,7 @@ static int vk_init(const bs_forge_services_v1_t *svc, void **out_ctx) {
     int rc = vk_init_core_and_engines(s);
     if (rc == BS_FORGE_OK) rc = vk_init_managers(s);
     if (rc == BS_FORGE_OK) rc = vk_init_exec_pipeline(s);
+    if (rc == BS_FORGE_OK) vk_boot_default_ds(s);
     if (rc == BS_FORGE_OK) {
         p_vk_rpc_deps_t rpcdeps = { &s->pub_svc, &s->frame, s->core_cmd };
         s->rpc = p_vk_rpc_create(&rpcdeps);
@@ -1233,10 +1257,16 @@ static uint64_t vk_host_commit_frame(vk_subsys_ctx_t *s, uint32_t flags, uint64_
             }
         }
     }
-    s->frame.end_frame(s->rg);
-    if (s->frame_had_cmdbuf) {
-        if (p_vk_descriptors_ring_has_allocs(s->desc)) p_vk_descriptors_advance_frame_ring(s->desc);
-        s->frame_had_cmdbuf = 0u;
+    int is_frame_end = ((flags & 2u) == 0u) ? 1 : 0;
+    if (is_frame_end) {
+        s->frame.end_frame(s->rg);
+        p_vk_images_on_end_frame(s->tex);
+        if (s->frame_had_cmdbuf) {
+            if (p_vk_descriptors_ring_has_allocs(s->desc)) p_vk_descriptors_advance_frame_ring(s->desc);
+            s->frame_had_cmdbuf = 0u;
+        }
+    } else if (s->desc) {
+        p_vk_descriptors_on_midframe_commit(s->desc, fn);
     }
     vk_hal_end_frame(s, fn);
     if (__builtin_expect(did_present && s->diag != NULL, 0)) {
@@ -1557,10 +1587,6 @@ static void vk_boot_default_ds(vk_subsys_ctx_t *s) {
     }
     bs_core_ds_desc_t ds_off = { VK_INT_DS_OFF, 1u, 7u, 0u };
     (void)p_vk_kit_pipe_create_ds_basic(s->pipes, &ds_off);
-}
-
-static int vk_boot_internals_job(vk_subsys_ctx_t *s) {
-    vk_boot_default_ds(s);
     for (uint32_t dw = 0u; dw < 2u; dw++) {
         bs_core_ds_stencil_desc_t ds_s; bs_mem_zero(NULL, &ds_s, sizeof(ds_s));
         ds_s.slot = dw ? VK_INT_DS_CLR_DS : VK_INT_DS_CLR_S; ds_s.gen = 1u;
@@ -1568,8 +1594,11 @@ static int vk_boot_internals_job(vk_subsys_ctx_t *s) {
         ds_s.front.fail_op = 2u; ds_s.front.depth_fail_op = 2u; ds_s.front.pass_op = 2u;
         ds_s.front.compare_func = 7u; ds_s.front.read_mask = 0xFFu; ds_s.front.write_mask = 0xFFu;
         ds_s.back = ds_s.front;
-        if (s->pipes) (void)p_vk_kit_pipe_create_ds(s->pipes, &ds_s);
+        (void)p_vk_kit_pipe_create_ds(s->pipes, &ds_s);
     }
+}
+
+static int vk_boot_internals_job(vk_subsys_ctx_t *s) {
     if (s->comp) (void)p_vk_shader_sched_emit_util_lib(s->comp, BS_SMELTER_UTIL_STANDIN_MESH, VK_INT_MESH_STANDIN_LIB_SLOT, 0u, 1);
     return BS_FORGE_OK;
 }
@@ -1595,7 +1624,6 @@ static int vk_boot_swapchain_job(vk_subsys_ctx_t *s, const vk_create_swapchain_p
             }
         }
     }
-    vk_boot_default_ds(s);
     return BS_FORGE_OK;
 }
 
@@ -1690,8 +1718,9 @@ static int vk_svc_exec_op(void *ctx, uint32_t vk_kind,
     s->reply_cap     = 0u;
     s->reply_out_len = NULL;
     uint64_t synced_fn = s->host_frame_n;
+    int      has_work  = vk_has_uncommitted_work(s);
     bs_lock_unlock(&s->state_lock);
-    vk_parallel_rec_end_sync_op(s->par_rec, sync_tok, synced_fn);
+    vk_parallel_rec_end_sync_op(s->par_rec, sync_tok, synced_fn, has_work);
     return rc;
 }
 
@@ -1744,7 +1773,17 @@ static int vk_svc_resolve_tex_slot(void *ctx, uint32_t vtex_id, uint32_t *out_sl
         *out_gen  = s->last_pres_gen  ? s->last_pres_gen  : (s->rt_gen ? s->rt_gen : 1u);
         return BS_FORGE_OK;
     }
-    *out_slot = vk_parallel_rec_resolve_tex(s->par_rec, vtex_id, out_gen);
+    if (vtex_id == 0u || vtex_id == 0xFFFFFFFFu) {
+        *out_slot = vtex_id;
+        *out_gen  = 1u;
+        return BS_FORGE_OK;
+    }
+    bs_lock_lock(&s->state_lock);
+    uint32_t ps = 0u, pg = 1u;
+    p_vk_images_resolve_rg(s->tex, s->rg, vtex_id, 1u, s->host_frame_n, &ps, &pg);
+    bs_lock_unlock(&s->state_lock);
+    *out_slot = ps ? ps : vtex_id;
+    *out_gen  = pg ? pg : 1u;
     return BS_FORGE_OK;
 }
 static bs_tex_id vk_svc_resolve_tex_id(void *ctx, uint32_t vtex_id) {
