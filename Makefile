@@ -139,7 +139,7 @@ $(BUNDLE_BIN): $(VK_OBJS) $(ENTRY_OBJ) $(LIB_KIT) $(BS_SDK_HOST_LIB_MK) | $(BUIL
 	$(BS_CXX) $(BS_PATRON_LDFLAGS) -o $(OBJ)/vk.bin $(VK_OBJS) $(ENTRY_OBJ) $(LIB_KIT) "$(BS_SDK_HOST_LIB)"
 	"$(BS_SDK_PACK)" --name "$(PATRON_NAME)" --bin "$(OBJ)/vk.bin" --out "$(BUNDLE)" \
 		--title "$(PATRON_TITLE)" --version "$(PATRON_VERSION)" \
-		--min-sdk "$(BS_SDK_VERSION)" \
+		--min-sdk "$(BS_PATRON_MIN_SDK)" \
 		--provides "$(PATRON_PROVIDES)" --test vk.test
 	@rm -f "$(OBJ)/vk.bin"
 
@@ -148,7 +148,7 @@ audit: all
 	@test -f $(BUNDLE)/Contents/Info.plist || { echo "[FAIL] missing Info.plist"; exit 1; }
 	@test -f $(BUNDLE)/Contents/Resources/manifest.conf || { echo "[FAIL] missing manifest.conf"; exit 1; }
 	@grep -qx 'version = $(PATRON_VERSION)' $(BUNDLE)/Contents/Resources/manifest.conf || { echo "[FAIL] manifest version != $(PATRON_VERSION)"; exit 1; }
-	@grep -qx 'min_sdk_version = $(BS_SDK_VERSION)' $(BUNDLE)/Contents/Resources/manifest.conf || { echo "[FAIL] manifest min_sdk_version != $(BS_SDK_VERSION)"; exit 1; }
+	@grep -qx 'min_sdk_version = $(BS_PATRON_MIN_SDK)' $(BUNDLE)/Contents/Resources/manifest.conf || { echo "[FAIL] manifest min_sdk_version != $(BS_PATRON_MIN_SDK)"; exit 1; }
 	@[ "$$(plutil -extract BSFullVersion raw $(BUNDLE)/Contents/Info.plist 2>/dev/null)" = "$(PATRON_VERSION)" ] || { echo "[FAIL] Info.plist BSFullVersion != $(PATRON_VERSION)"; exit 1; }
 	@otool -hv $(BUNDLE_BIN) | grep -q 'BUNDLE' || { echo "[FAIL] $(BUNDLE_BIN) is not MH_BUNDLE"; exit 1; }
 	@exp=$$(nm -gU $(BUNDLE_BIN) | awk '{print $$3}' | sort); \
@@ -167,7 +167,7 @@ audit: all
 	  echo "[FAIL] Rule-6 mutable global detected!"; exit 1; \
 	fi
 	@codesign --verify --deep --strict $(BUNDLE) || { echo "[FAIL] codesign verify failed"; exit 1; }
-	@python3 "$(BS_SDK_SOURCE_AUDIT)" --check-source blacksmith-source.json --patron-manifest "$(BUNDLE)/Contents/Resources/manifest.conf"
+	@python3 "$(BS_SDK_SOURCE_AUDIT)" --check-source blacksmith-source.json --patron-manifest "$(BUNDLE)/Contents/Resources/manifest.conf" --version-header "$(BS_SDK_INCDIR)/bs_abi_version.h"
 	@echo "[PASS] $(PATRON_NAME).patron standalone SDK audit clean (MH_BUNDLE, 1 export, 0 frameworks, 0 globals, source manifest & codesign OK)"
 	@python3 scripts/gen_vk_ext_registry.py --self-test
 
