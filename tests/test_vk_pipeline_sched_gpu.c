@@ -960,9 +960,11 @@ static int test_s4_prescan_dynamic_prebinds_gpu(void) {
     return 0;
 }
 
-/* S5 (from test_vk_stage3_obs_unit S4 memless promote & demote):
- * Auto-memoryless RTs keep memoryless on dead stores & full-range alias views, lazily demote on
- * live STORE_STORE, sampled-DS bind, and UPLOAD_IMAGE (TRANSFER_DST|MUTABLE_FMT), while STORAGE stays private. */
+/* S5 (Kind 1 Anvil Texture Policy):
+ * Pure DEPTH_ATT starts immediate memoryless and stays memoryless on dead stores; SAMPLED &
+ * TRANSFER_DST|MUTABLE_FMT RTs start Private lossless (0 frame-0 recreates on upload/DS/store),
+ * full-range alias views keep zero recreates, STORAGE stays Private, and a 2-frame clean
+ * transient-only SAMPLED RT auto-promotes to memoryless on Frame 3. */
 static int test_s5_memless_promote_and_demote_gpu(void) {
     vk_test_env_t env;
     if (!vk_test_env_boot(&env, 0u)) { vk_test_env_destroy(&env); return 1; }
@@ -976,6 +978,7 @@ static int test_s5_memless_promote_and_demote_gpu(void) {
                           VK_WIRE_IMG_CREATE_MUTABLE_FMT);
     s4_create_flagged_img(&env, 134u, W, H, 37u, VK_WIRE_IMG_USAGE_COLOR_ATT | VK_WIRE_IMG_USAGE_STORAGE, 0u);
     vk_test_create_img(&env, 135u, W, H, 37u, VK_WIRE_IMG_USAGE_COLOR_ATT | VK_WIRE_IMG_USAGE_TRANSFER_SRC);
+    s4_create_flagged_img(&env, 137u, W, H, 37u, VK_WIRE_IMG_USAGE_COLOR_ATT | VK_WIRE_IMG_USAGE_SAMPLED, 0u);
     vk_test_create_sampler(&env, 13u);
     vk_test_create_dsl_pl_1b(&env, 13u, 1u, 1u, 0x10u);
     vk_test_alloc_ds(&env, 13u, 13u);
@@ -984,7 +987,7 @@ static int test_s5_memless_promote_and_demote_gpu(void) {
     vk_test_create_gfx_pso(&env, 130u, 13u, 130u, 131u, 37u, W, H);
     vk_test_flush_pipelines(&env);
 
-    /* 1. Full-range same-format alias view on MUTABLE_FMT image MUST keep memoryless (0 texture recreates) */
+    /* 1. Full-range same-format alias view on MUTABLE_FMT image MUST stay zero-recreate */
     uint64_t a0 = s4_assets_installed(&env);
     vk_create_img_view_pkt_t vp;
     bs_mem_zero(env.mem, &vp, sizeof(vp));
@@ -994,7 +997,7 @@ static int test_s5_memless_promote_and_demote_gpu(void) {
     vk_test_track_img(&env, 136u);
     int alias_kept = (s4_assets_installed(&env) == a0);
 
-    /* 2. UPLOAD_IMAGE on memoryless TRANSFER_DST|MUTABLE_FMT image MUST lazily demote (1 recreate) & land pixels */
+    /* 2. UPLOAD_IMAGE on TRANSFER_DST|MUTABLE_FMT RT starts Private (0 recreates) & lands pixels */
     uint32_t blue_buf[32u * 32u];
     for (uint32_t i = 0u; i < 32u * 32u; i++) blue_buf[i] = 0xFFFF0000u; /* RGBA8 Blue */
     uint64_t a1 = s4_assets_installed(&env);
@@ -1005,25 +1008,25 @@ static int test_s5_memless_promote_and_demote_gpu(void) {
     up.data_ref.offset = vk_test_uma_stage(&env, blue_buf, (uint32_t)sizeof(blue_buf));
     up.data_ref.length = (uint32_t)sizeof(blue_buf);
     env.vk->exec_op(env.vk->ctx, VK_KIND_UPLOAD_IMAGE, &up, (uint32_t)sizeof(up), NULL, 0u, NULL);
-    int upload_demoted = (s4_assets_installed(&env) > a1);
+    int upload_zero_recreate = (s4_assets_installed(&env) == a1 && s4_resolve_gen(&env, 133u) == 1u);
 
-    /* 3. Binding c2 to SAMPLED_IMAGE DS MUST lazily demote c2 (1 recreate) */
+    /* 3. Binding c2 to SAMPLED_IMAGE DS starts Private (0 recreates, clears MEMLESS_CAND) */
     uint64_t a2 = s4_assets_installed(&env);
     vk_test_write_ds_img(&env, 13u, 0u, 0u, 1u, 132u, 13u);
-    int ds_demoted = (s4_assets_installed(&env) > a2);
+    int ds_zero_recreate = (s4_assets_installed(&env) == a2 && s4_resolve_gen(&env, 132u) == 1u);
 
     const float red[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
     const float green[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
     uint8_t buf[2048];
     vk_cb_t cb;
 
-    /* Warm up cmdbuf descriptor/BDA table boot (like S1) so 4a delta tracks ONLY texture demotions. */
+    /* Warm up cmdbuf descriptor/BDA table boot so 4a delta tracks ONLY texture state. */
     vk_cb_init(&cb, env.mem, buf, (uint32_t)sizeof(buf));
     vk_cb_set_vp_sc(&cb, W, H);
     env.vk->exec_cmdbuf(env.vk->ctx, NULL, cb.buf, cb.len);
     vk_test_commit_present(&env);
 
-    /* 4a. Dead depth store overwritten by DONT_CARE -> stays memoryless (0 recreates!) */
+    /* 4a. Dead depth store overwritten by DONT_CARE -> stays immediate memoryless (0 recreates!) */
     uint64_t a3 = s4_assets_installed(&env);
     vk_cb_init(&cb, env.mem, buf, (uint32_t)sizeof(buf));
     vk_wire_dyn_att_t d1 = vk_test_dyn_att(130u, 126u, W, H, 1u, 0u);
@@ -1032,9 +1035,9 @@ static int test_s5_memless_promote_and_demote_gpu(void) {
     vk_cb_begin_dyn(&cb, W, H, 0u, 1u, 0u, &d2); vk_cb_end_rp(&cb);
     env.vk->exec_cmdbuf(env.vk->ctx, NULL, cb.buf, cb.len);
     vk_test_commit_present(&env);
-    int depth_kept = (s4_assets_installed(&env) == a3);
+    int depth_kept = (s4_assets_installed(&env) == a3 && s4_resolve_gen(&env, 130u) == 1u);
 
-    /* 4b. STORAGE RT live STORE_STORE -> already private (0 recreates, phys_gen stays 1!) */
+    /* 4b. STORAGE RT live STORE_STORE -> already Private lossless (0 recreates, phys_gen stays 1!) */
     uint64_t a4 = s4_assets_installed(&env);
     vk_cb_init(&cb, env.mem, buf, (uint32_t)sizeof(buf));
     vk_cb_begin_dyn_clear(&cb, 134u, 37u, W, H, red); vk_cb_end_rp(&cb);
@@ -1042,7 +1045,7 @@ static int test_s5_memless_promote_and_demote_gpu(void) {
     vk_test_commit_present(&env);
     int st_kept = (s4_assets_installed(&env) == a4 && s4_resolve_gen(&env, 134u) == 1u);
 
-    /* 4c. Live STORE_STORE on memoryless c1 -> MUST lazily demote (recreate + gen >= 2)! */
+    /* 4c. Live STORE_STORE on SAMPLED c1 -> stays Private lossless (0 recreates, gen stays 1)! */
     uint64_t a5 = s4_assets_installed(&env);
     vk_cb_init(&cb, env.mem, buf, (uint32_t)sizeof(buf));
     vk_cb_begin_dyn_clear(&cb, 131u, 37u, W, H, red); vk_cb_end_rp(&cb);
@@ -1052,7 +1055,17 @@ static int test_s5_memless_promote_and_demote_gpu(void) {
     vk_cb_draw_quad_pass(&cb, 135u, 37u, W, H, 130u, 13u, 13u);
     env.vk->exec_cmdbuf(env.vk->ctx, NULL, cb.buf, cb.len);
     vk_test_commit_present(&env);
-    int c1_demoted = (s4_assets_installed(&env) > a5 && s4_resolve_gen(&env, 131u) >= 2u);
+    int c1_zero_recreate = (s4_assets_installed(&env) == a5 && s4_resolve_gen(&env, 131u) == 1u);
+
+    /* 4d. Transient-only SAMPLED RT 137u auto-promotes to memoryless after 2 clean frames (Frame 3)! */
+    for (uint32_t f = 0u; f < 3u; f++) {
+        vk_cb_init(&cb, env.mem, buf, (uint32_t)sizeof(buf));
+        vk_wire_dyn_att_t ct = vk_test_dyn_att(137u, 37u, W, H, 1u, 1u);
+        vk_cb_begin_dyn(&cb, W, H, 1u, 0u, 0u, &ct); vk_cb_end_rp(&cb);
+        env.vk->exec_cmdbuf(env.vk->ctx, NULL, cb.buf, cb.len);
+        vk_test_commit_present(&env);
+    }
+    int hist_promoted = (s4_resolve_gen(&env, 137u) == 2u);
 
     uint8_t p_up[4] = { 0 }, p_c1[4] = { 0 }, p_c2[4] = { 0 };
     int ok_up = vk_test_read_pixel(&env, 133u, W, H, 16u, 16u, p_up) && p_up[0] == 0u && p_up[2] == 255u;
@@ -1060,13 +1073,14 @@ static int test_s5_memless_promote_and_demote_gpu(void) {
     int ok_c2 = vk_test_read_pixel(&env, 135u, W, H, 16u, 16u, p_c2) && p_c2[1] == 255u && p_c2[0] == 0u;
     vk_test_env_destroy(&env);
 
-    if (cb.overflow || !alias_kept || !upload_demoted || !ds_demoted ||
-        !depth_kept || !c1_demoted || !st_kept || !ok_up || !ok_c1 || !ok_c2) {
-        fprintf(stderr, "[FAIL] S5_MEMLESS_PROMOTE_AND_DEMOTE_GPU: alias=%d up_d=%d ds_d=%d d_k=%d c1_d=%d st_k=%d px=(%d,%d,%d)\n",
-                alias_kept, upload_demoted, ds_demoted, depth_kept, c1_demoted, st_kept, ok_up, ok_c1, ok_c2);
+    if (cb.overflow || !alias_kept || !upload_zero_recreate || !ds_zero_recreate ||
+        !depth_kept || !c1_zero_recreate || !st_kept || !hist_promoted || !ok_up || !ok_c1 || !ok_c2) {
+        fprintf(stderr, "[FAIL] S5_MEMLESS_PROMOTE_AND_DEMOTE_GPU: alias=%d up0=%d ds0=%d d_k=%d c10=%d st_k=%d prom=%d px=(%d,%d,%d)\n",
+                alias_kept, upload_zero_recreate, ds_zero_recreate, depth_kept, c1_zero_recreate,
+                st_kept, hist_promoted, ok_up, ok_c1, ok_c2);
         return 1;
     }
-    printf("[PASS] S5_MEMLESS_PROMOTE_AND_DEMOTE_GPU: dead-depth & alias kept memoryless; store/DS/upload demoted cleanly; STORAGE excluded\n");
+    printf("[PASS] S5_MEMLESS_PROMOTE_AND_DEMOTE_GPU: 0 frame-0 recreates on SAMPLED/TRANSFER RTs; dead-depth immediate memoryless; 2-frame transient RT promoted\n");
     return 0;
 }
 
