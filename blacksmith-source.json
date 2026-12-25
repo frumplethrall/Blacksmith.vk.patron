@@ -7,7 +7,7 @@
   "owner": "frumplethrall",
   "repo": "frumplethrall/Blacksmith.vk.patron",
   "homepage": "https://github.com/frumplethrall/Blacksmith.vk.patron",
-  "version": "0.2.3.2",
+  "version": "0.2.3.3",
   "abi_gen": 4,
   "min_sdk_version": "0.4.4.0",
   "provides": [
