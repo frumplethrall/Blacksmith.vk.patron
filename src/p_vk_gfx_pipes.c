@@ -1506,6 +1506,71 @@ int p_vk_gfx_pipes_get_gpso_info(const p_vk_gfx_pipes_t *m, uint32_t vgpso_id, v
     return 1;
 }
 
+int p_vk_gfx_pipes_get_bind_info(const p_vk_gfx_pipes_t *m, uint32_t vgpso_id, vk_gpso_bind_info_t *out) {
+    if (!m || !m->host_gpsos || vgpso_id == 0u || vgpso_id >= m->gpso_cap) return 0;
+    const vk_host_gpso_t *hg = &m->host_gpsos[vgpso_id];
+    if (!hg->valid) return 0;
+    if (!out) return 1;
+    *out = (vk_gpso_bind_info_t){
+        .dyn_state_mask          = hg->dyn_state_mask,
+        .stencil_ds_slot         = hg->stencil_ds_slot,
+        .line_width              = hg->line_width,
+        .depth_bias_const        = hg->depth_bias_const,
+        .depth_bias_slope        = hg->depth_bias_slope,
+        .depth_bias_clamp        = hg->depth_bias_clamp,
+        .depth_bounds_min        = hg->depth_bounds_min,
+        .depth_bounds_max        = hg->depth_bounds_max,
+        .blend_const             = hg->has_static_blend_const ? hg->blend_const : NULL,
+        .vb_strides              = (hg->vb_dyn_stride || hg->robust_vtx) ? hg->vb_strides : NULL,
+        .vps                     = hg->has_static_vp ? hg->vps : NULL,
+        .scs                     = hg->has_static_sc ? hg->scs : NULL,
+        .sample_locs             = (hg->sample_locs_count > 0u) ? hg->sample_locs : NULL,
+        .mesh_obj_tpg            = hg->is_mesh ? hg->mesh_obj_tpg : NULL,
+        .mesh_mesh_tpg           = hg->is_mesh ? hg->mesh_mesh_tpg : NULL,
+        .cull_mode               = (uint8_t)hg->cull_mode,
+        .front_face              = (uint8_t)hg->front_face,
+        .prim_type               = (uint8_t)hg->prim_type,
+        .vk_topo                 = hg->vk_topo,
+        .is_tess                 = hg->is_tess,
+        .patch_cp                = hg->patch_cp,
+        .tess_obj_tpg            = hg->tess_obj_tpg,
+        .tess_obj_z              = hg->tess_obj_z,
+        .gs_out_topo             = hg->gs_out_topo,
+        .is_mesh                 = hg->is_mesh,
+        .wide_line               = hg->wide_line,
+        .stage_mask              = (uint8_t)((hg->tpl.fs_mod_id ? 1u : 0u) | (hg->tpl.gs_mod_id ? 2u : 0u) |
+                                             (hg->tpl.tcs_mod_id ? 4u : 0u) | (hg->is_mesh ? 8u : 0u) |
+                                             (hg->tpl.tes_mod_id ? 16u : 0u)),
+        .stencil_dyn_mask        = hg->stencil_dyn_mask,
+        .depth_test              = hg->depth_test,
+        .depth_write             = hg->depth_write,
+        .depth_op                = hg->depth_op,
+        .has_static_stencil_ref  = hg->has_static_stencil_ref,
+        .stencil_ref_front       = hg->stencil_ref_front,
+        .stencil_ref_back        = hg->stencil_ref_back,
+        .depth_clip_clamp        = hg->depth_clip_clamp,
+        .fill_mode_lines         = hg->fill_mode_lines,
+        .depth_bias_en           = hg->depth_bias_en,
+        .depth_bounds_en         = hg->depth_bounds_en,
+        .raster_discard          = hg->raster_discard,
+        .prim_restart_enable     = hg->prim_restart_enable,
+        .line_raster_mode        = hg->line_raster_mode,
+        .sample_count            = (uint8_t)hg->tpl.sample_count,
+        .sample_locs_enable      = hg->sample_locs_enable,
+        .sample_locs_count       = hg->sample_locs_count,
+        .vb_dyn_stride           = hg->vb_dyn_stride,
+        .robust_vtx              = hg->robust_vtx,
+        .has_static_depth_bounds = hg->has_static_depth_bounds,
+        .has_static_depth_bias   = hg->has_static_depth_bias,
+        .has_static_blend_const  = hg->has_static_blend_const,
+        .has_static_vp           = hg->has_static_vp,
+        .has_static_sc           = hg->has_static_sc,
+        .vp_count                = (uint8_t)hg->vp_count,
+        .sc_count                = (uint8_t)hg->sc_count,
+    };
+    return 1;
+}
+
 uint32_t p_vk_gfx_pipes_get_phys_slot(const p_vk_gfx_pipes_t *m, uint32_t vgpso_id) {
     if (!m || !m->host_gpsos || vgpso_id == 0u || vgpso_id >= m->gpso_cap) return 0u;
     const vk_host_gpso_t *hg = &m->host_gpsos[vgpso_id];

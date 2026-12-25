@@ -215,6 +215,31 @@ typedef struct vk_gpso_scan_info {
     uint8_t      is_depth_rect_copy;
 } vk_gpso_scan_info_t;
 
+typedef struct vk_gpso_bind_info {
+    uint64_t                    dyn_state_mask;
+    uint32_t                    stencil_ds_slot;
+    float                       line_width, depth_bias_const, depth_bias_slope, depth_bias_clamp;
+    float                       depth_bounds_min, depth_bounds_max;
+    const float                *blend_const;
+    const uint32_t             *vb_strides;
+    const bs_core_viewport_t   *vps;
+    const bs_core_scissor_t    *scs;
+    const bs_core_sample_pos_t *sample_locs;
+    const uint16_t             *mesh_obj_tpg;
+    const uint16_t             *mesh_mesh_tpg;
+    uint8_t                     cull_mode, front_face, prim_type, vk_topo;
+    uint8_t                     is_tess, patch_cp, tess_obj_tpg, tess_obj_z;
+    uint8_t                     gs_out_topo, is_mesh, wide_line, stage_mask;
+    uint8_t                     stencil_dyn_mask, depth_test, depth_write, depth_op;
+    uint8_t                     has_static_stencil_ref, stencil_ref_front, stencil_ref_back;
+    uint8_t                     depth_clip_clamp, fill_mode_lines, depth_bias_en, depth_bounds_en;
+    uint8_t                     raster_discard, prim_restart_enable, line_raster_mode;
+    uint8_t                     sample_count, sample_locs_enable, sample_locs_count;
+    uint8_t                     vb_dyn_stride, robust_vtx;
+    uint8_t                     has_static_depth_bounds, has_static_depth_bias, has_static_blend_const;
+    uint8_t                     has_static_vp, has_static_sc, vp_count, sc_count;
+} vk_gpso_bind_info_t;
+
 p_vk_gfx_pipes_t *p_vk_gfx_pipes_create(const p_vk_gfx_pipes_deps_t *deps);
 void          p_vk_gfx_pipes_destroy(p_vk_gfx_pipes_t *m);
 
@@ -232,6 +257,7 @@ void     p_vk_gfx_pipes_ensure_gpso(p_vk_gfx_pipes_t *m, uint32_t vgpso_id, uint
 void     p_vk_gfx_pipes_ensure_cpso(p_vk_gfx_pipes_t *m, uint32_t vcpso_id,
                                 uint32_t *out_slot, uint32_t *out_gen, uint32_t *out_mod_id);
 int      p_vk_gfx_pipes_get_gpso_info(const p_vk_gfx_pipes_t *m, uint32_t vgpso_id, vk_gpso_info_t *out_info);
+int      p_vk_gfx_pipes_get_bind_info(const p_vk_gfx_pipes_t *m, uint32_t vgpso_id, vk_gpso_bind_info_t *out_info);
 int      p_vk_gfx_pipes_get_scan_info(const p_vk_gfx_pipes_t *m, uint32_t vgpso_id, vk_gpso_scan_info_t *out_info);
 uint32_t p_vk_gfx_pipes_get_phys_slot(const p_vk_gfx_pipes_t *m, uint32_t vgpso_id);
 int      p_vk_gfx_pipes_gpso_has_template(const p_vk_gfx_pipes_t *m, uint32_t vgpso_or_phys);
