@@ -51,6 +51,7 @@ struct vk_desc_layout {
     vk_host_dsl_t *host_dsls;
     vk_id_pool_t  *dsl_pool;
     uint32_t       dsl_cap;
+    uint32_t       bindless_dsl_cnt;
     vk_host_pl_t  *host_pls;
     vk_id_pool_t  *pl_pool;
     uint32_t       pl_cap;
@@ -336,6 +337,7 @@ void vk_desc_layout_create_dsl(vk_desc_layout_t *l, const uint8_t *raw, uint32_t
     if (!dl_ensure_dsl(l, hdr->dsl_id)) return;
     vk_host_dsl_t *dsl = &l->host_dsls[hdr->dsl_id];
     uint32_t keep_refs = (dsl->valid && dsl->ref_count > 0u) ? dsl->ref_count : 1u;
+    if (dsl->valid && (dsl->flags & 8u) != 0u && l->bindless_dsl_cnt > 0u) l->bindless_dsl_cnt--;
     bs_mem_host_free(NULL, dsl->decls);
     bs_mem_host_free(NULL, dsl->imms);
     bs_mem_zero(NULL, dsl, sizeof(*dsl));
@@ -412,6 +414,7 @@ void vk_desc_layout_create_dsl(vk_desc_layout_t *l, const uint8_t *raw, uint32_t
             }
         }
     }
+    if ((dsl->flags & 8u) != 0u) l->bindless_dsl_cnt++;
     if (__builtin_expect(l->on_dsl_bindless_log != NULL && (dsl->flags & 8u) != 0u, 0)) {
         dsl_log_bindless(l, hdr->dsl_id, dsl);
     }
@@ -430,6 +433,7 @@ void vk_desc_layout_dsl_release(vk_desc_layout_t *l, uint32_t dsl_id) {
         dsl->ref_count--;
         return;
     }
+    if ((dsl->flags & 8u) != 0u && l->bindless_dsl_cnt > 0u) l->bindless_dsl_cnt--;
     bs_mem_host_free(NULL, dsl->decls);
     bs_mem_host_free(NULL, dsl->imms);
     bs_mem_zero(NULL, dsl, sizeof(*dsl));
@@ -455,6 +459,10 @@ int vk_desc_layout_get_dsl(const vk_desc_layout_t *l, uint32_t dsl_id, vk_desc_d
 int vk_desc_layout_dsl_is_bindless(const vk_desc_layout_t *l, uint32_t dsl_id) {
     if (!l || !l->host_dsls || dsl_id == 0u || dsl_id >= l->dsl_cap) return 0;
     return (l->host_dsls[dsl_id].valid && (l->host_dsls[dsl_id].flags & 8u) != 0u) ? 1 : 0;
+}
+
+int vk_desc_layout_has_any_bindless(const vk_desc_layout_t *l) {
+    return (l && l->bindless_dsl_cnt > 0u) ? 1 : 0;
 }
 
 int vk_desc_layout_dsl_has_ind_table(const vk_desc_layout_t *l, uint32_t dsl_id) {

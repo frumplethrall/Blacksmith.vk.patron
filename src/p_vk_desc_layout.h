@@ -58,6 +58,7 @@ void     vk_desc_layout_query_dsl_support(const uint8_t *raw, uint32_t raw_len,
 int      vk_desc_layout_get_dsl(const vk_desc_layout_t *l, uint32_t dsl_id,
                                 vk_desc_dsl_view_t *out_view);
 int      vk_desc_layout_dsl_is_bindless(const vk_desc_layout_t *l, uint32_t dsl_id);
+int      vk_desc_layout_has_any_bindless(const vk_desc_layout_t *l);
 int      vk_desc_layout_dsl_has_ind_table(const vk_desc_layout_t *l, uint32_t dsl_id);
 int      vk_desc_layout_dsl_is_argbuf(const vk_desc_layout_t *l, uint32_t dsl_id);
 int      vk_desc_layout_dsl_bl_slice(const vk_desc_dsl_view_t *dsl, uint32_t binding);

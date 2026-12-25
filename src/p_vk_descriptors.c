@@ -1037,7 +1037,8 @@ void p_vk_descriptors_prepare_cmdbuf(p_vk_descriptors_t *m, const uint8_t *base,
     }
     if (__builtin_expect(p_vk_bindless_has_dirty(m->bindless), 0)) p_vk_bindless_flush_dirty(m->bindless);
     if (__builtin_expect(p_vk_desc_table_has_dirty(m->desc_tables), 0)) p_vk_desc_table_flush_dirty(m->desc_tables);
-    if (__builtin_expect(!p_vk_bindless_is_booted(m->bindless) && base != NULL, 0)) {
+    if (__builtin_expect(!p_vk_bindless_is_booted(m->bindless) &&
+                         vk_desc_layout_has_any_bindless(m->layouts) && base != NULL, 0)) {
         vk_cmd_iter_t it;
         vk_cmd_iter_init(&it, base, 0u, byte_len);
         const vk_cmd_hdr_t *sh;
