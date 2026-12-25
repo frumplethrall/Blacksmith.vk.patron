@@ -77,7 +77,9 @@ struct p_vk_kit_sync {
     bs_mem_t              *mem;
 
     vk_host_qpool_t  *qpools;
+    vk_id_pool_t     *qpool_pool;
     uint8_t          *events;
+    vk_id_pool_t     *event_pool;
 
     uint8_t          *fence_used;
     uint8_t          *fence_sig;
@@ -349,7 +351,11 @@ p_vk_kit_sync_t *p_vk_kit_sync_create(const p_vk_kit_sync_deps_t *deps) {
     sq->occ_chunk_slots = (vis_b >= 8u) ? (vis_b / 8u) : 1u;
 
     sq->qpools       = (vk_host_qpool_t *)bs_mem_host_calloc(mem, VK_SYNC_MAX_QPOOL, sizeof(vk_host_qpool_t));
+    vk_id_pool_cfg_t qcfg = { 1u, VK_SYNC_MAX_QPOOL, VK_SYNC_MAX_QPOOL, 0u, 0u };
+    sq->qpool_pool   = vk_id_pool_create(&qcfg);
     sq->events       = (uint8_t *)bs_mem_host_calloc(mem, VK_SYNC_MAX_EVENT, sizeof(uint8_t));
+    vk_id_pool_cfg_t ecfg = { 1u, VK_SYNC_MAX_EVENT, VK_SYNC_MAX_EVENT, 0u, 0u };
+    sq->event_pool   = vk_id_pool_create(&ecfg);
     sq->fence_cap    = VK_SYNC_INIT_FENCE;
     sq->fence_used   = (uint8_t *)bs_mem_host_calloc(mem, sq->fence_cap, sizeof(uint8_t));
     sq->fence_sig    = (uint8_t *)bs_mem_host_calloc(mem, sq->fence_cap, sizeof(uint8_t));
@@ -368,7 +374,7 @@ p_vk_kit_sync_t *p_vk_kit_sync_create(const p_vk_kit_sync_deps_t *deps) {
     sq->sem_events   = (bs_event_id *)bs_mem_host_calloc(mem, sq->sem_cap, sizeof(bs_event_id));
     sq->sem_gens     = (uint32_t *)bs_mem_host_calloc(mem, sq->sem_cap, sizeof(uint32_t));
 
-    if (!sq->qpools || !sq->events || !sq->fence_used || !sq->fence_sig ||
+    if (!sq->qpools || !sq->qpool_pool || !sq->events || !sq->event_pool || !sq->fence_used || !sq->fence_sig ||
         !sq->fence_tfn || !sq->fence_pool || !sq->cmdpool_used || !sq->cmdpool_pool ||
         !sq->cmdbufs || !sq->cmdbuf_pool || !sq->sem_events || !sq->sem_gens) {
         p_vk_kit_sync_destroy(sq);
@@ -437,7 +443,9 @@ void p_vk_kit_sync_destroy(p_vk_kit_sync_t *sq) {
         }
         bs_mem_host_free(mem, sq->qpools);
     }
+    vk_id_pool_destroy(sq->qpool_pool);
     bs_mem_host_free(mem, sq->events);
+    vk_id_pool_destroy(sq->event_pool);
     bs_mem_host_free(mem, sq->fence_used);
     bs_mem_host_free(mem, sq->fence_sig);
     bs_mem_host_free(mem, sq->fence_tfn);
@@ -527,10 +535,16 @@ static void sq_init_qpool_hw(p_vk_kit_sync_t *sq, vk_host_qpool_t *qp, uint32_t 
     }
 }
 
+uint32_t p_vk_kit_sync_qpool_alloc_id(p_vk_kit_sync_t *sq) {
+    if (!sq || !sq->qpool_pool) return 0u;
+    return vk_id_pool_alloc(sq->qpool_pool, NULL, NULL);
+}
+
 void p_vk_kit_sync_query_ctrl(p_vk_kit_sync_t *sq, const vk_query_ctrl_pkt_t *p) {
     if (!sq || !sq->qpools || !p || p->qp_id == 0u || p->qp_id >= VK_SYNC_MAX_QPOOL) return;
     vk_host_qpool_t *qp = &sq->qpools[p->qp_id];
     if (p->op == VK_QUERY_CTRL_CREATE) {
+        if (sq->qpool_pool) (void)vk_id_pool_claim(sq->qpool_pool, p->qp_id);
         sq_free_qpool_arrays(sq, qp, 0);
         uint32_t cnt   = p->count ? p->count : 1u;
         if (cnt > 65536u) cnt = 65536u;
@@ -579,6 +593,7 @@ void p_vk_kit_sync_query_ctrl(p_vk_kit_sync_t *sq, const vk_query_ctrl_pkt_t *p)
             sq->pstat_hw_suspended   = 0u;
         }
         sq_free_qpool_arrays(sq, qp, 0);
+        if (sq->qpool_pool) vk_id_pool_free(sq->qpool_pool, p->qp_id);
     } else if (p->op == VK_QUERY_CTRL_HOST_RESET) {
         p_vk_kit_sync_query_reset(sq, p->qp_id, p->first, p->count);
         return;
@@ -1286,9 +1301,20 @@ int p_vk_kit_sync_query_pack_copy(p_vk_kit_sync_t *sq, uint32_t qp_id,
     return flushed;
 }
 
+uint32_t p_vk_kit_sync_event_alloc_id(p_vk_kit_sync_t *sq) {
+    if (!sq || !sq->event_pool) return 0u;
+    return vk_id_pool_alloc(sq->event_pool, NULL, NULL);
+}
+
 void p_vk_kit_sync_event_ctrl(p_vk_kit_sync_t *sq, const vk_event_ctrl_pkt_t *p) {
     if (!sq || !sq->events || !p || p->ev_id == 0u || p->ev_id >= VK_SYNC_MAX_EVENT) return;
-    if (p->op == VK_EVENT_CTRL_CREATE || p->op == VK_EVENT_CTRL_DESTROY || p->op == VK_EVENT_CTRL_RESET) {
+    if (p->op == VK_EVENT_CTRL_CREATE) {
+        if (sq->event_pool) (void)vk_id_pool_claim(sq->event_pool, p->ev_id);
+        sq->events[p->ev_id] = 0u;
+    } else if (p->op == VK_EVENT_CTRL_DESTROY) {
+        sq->events[p->ev_id] = 0u;
+        if (sq->event_pool) vk_id_pool_free(sq->event_pool, p->ev_id);
+    } else if (p->op == VK_EVENT_CTRL_RESET) {
         sq->events[p->ev_id] = 0u;
     } else if (p->op == VK_EVENT_CTRL_SET) {
         sq->events[p->ev_id] = 1u;

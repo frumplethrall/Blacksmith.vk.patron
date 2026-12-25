@@ -51,6 +51,7 @@ p_vk_kit_sync_t *p_vk_kit_sync_create(const p_vk_kit_sync_deps_t *deps);
 void               p_vk_kit_sync_destroy(p_vk_kit_sync_t *sq);
 
 /* QueryPool & hardware occlusion visibility */
+uint32_t p_vk_kit_sync_qpool_alloc_id(p_vk_kit_sync_t *sq);
 void p_vk_kit_sync_query_ctrl(p_vk_kit_sync_t *sq, const vk_query_ctrl_pkt_t *p);
 void p_vk_kit_sync_query_results(p_vk_kit_sync_t *sq, const vk_ask_query_results_in_t *in,
                            uint64_t host_frame_n, uint8_t *out_dst, uint64_t out_cap,
@@ -110,6 +111,7 @@ int  p_vk_kit_sync_query_pack_copy(p_vk_kit_sync_t *sq, uint32_t qp_id,
                              uint8_t *out_dst, uint32_t copy_bytes);
 
 /* Events */
+uint32_t p_vk_kit_sync_event_alloc_id(p_vk_kit_sync_t *sq);
 void p_vk_kit_sync_event_ctrl(p_vk_kit_sync_t *sq, const vk_event_ctrl_pkt_t *p);
 void p_vk_kit_sync_event_cmd(p_vk_kit_sync_t *sq, uint32_t ev_id, int set_val);
 int  p_vk_kit_sync_event_is_set(const p_vk_kit_sync_t *sq, uint32_t ev_id);
