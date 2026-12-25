@@ -225,6 +225,10 @@ void vk_cmd_exec_quiesce(vk_cmd_exec_t *ce) {
     if (ce) vk_pass_exec_quiesce(ce->d.pass_exec, VK_PASS_QUIESCE_ALL);
 }
 
+void vk_cmd_exec_set_parallel_stitch(vk_cmd_exec_t *ce, uint32_t enc_opts) {
+    if (ce) vk_pass_exec_set_parallel_stitch(ce->d.pass_exec, enc_opts);
+}
+
 void vk_cmd_exec_on_end_frame(vk_cmd_exec_t *ce) {
     if (!ce) return;
     ce->comp_dirty = 0u;

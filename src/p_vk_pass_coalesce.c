@@ -32,28 +32,34 @@ struct vk_pass_coalesce {
     uint32_t last_pass_depth_phys;
     uint32_t last_pass_color_vtex;
     uint32_t last_pass_depth_vtex;
-    uint32_t last_pass_flags;
-    uint32_t last_pass_resolve_phys;
     uint32_t last_pass_extra_phys[BS_CORE_MAX_COLOR_ATTS - 1u];
-    uint32_t last_pass_extra_gen[BS_CORE_MAX_COLOR_ATTS - 1u];
     uint32_t last_pass_extra_vtex[BS_CORE_MAX_COLOR_ATTS - 1u];
-    uint32_t last_pass_extra_res_phys[BS_CORE_MAX_COLOR_ATTS - 1u];
 
     struct {
-        uint32_t valid;
-        uint32_t pending_end_pass;
-        uint32_t active_in_subset;
-        uint32_t color_phys_slot;
-        uint32_t color_phys_gen;
-        uint32_t color_log_slot;
-        uint32_t depth_phys_slot;
-        uint32_t depth_phys_gen;
-        uint32_t depth_log_slot;
-        uint32_t w, h, samples, mip_slice_flags;
-        uint32_t extra_cnt;
-        uint8_t  standin_allowed;
-        uint32_t extra_log_slots[BS_CORE_MAX_COLOR_ATTS - 1u];
-        uint32_t extra_fmts[BS_CORE_MAX_COLOR_ATTS - 1u];
+        uint8_t             valid;
+        uint8_t             has_ext;
+        bs_core_pass_desc_t bp;
+        bs_core_pass_ext_t  ext;
+        bs_anvil_pass_ids_t ids;
+        bs_pass_sig_t       sig;
+    } open_pass;
+
+    struct {
+        uint32_t            valid;
+        uint32_t            pending_end_pass;
+        uint32_t            active_in_subset;
+        uint32_t            color_log_slot;
+        uint32_t            depth_log_slot;
+        uint32_t            w, h;
+        uint32_t            extra_cnt;
+        uint8_t             has_ext;
+        uint8_t             map_non_identity;
+        uint8_t             standin_allowed;
+        uint32_t            extra_log_slots[BS_CORE_MAX_COLOR_ATTS - 1u];
+        bs_core_pass_desc_t bp;
+        bs_core_pass_ext_t  ext;
+        bs_anvil_pass_ids_t ids;
+        bs_pass_sig_t       sig;
     } mrt_sup;
 
     struct {
@@ -107,6 +113,8 @@ static void coal_resolve_tex(const vk_pass_coalesce_t *coal, uint32_t slot, uint
 
 static void coal_clear_deferred_state(vk_pass_coalesce_t *coal) {
     coal->deferred_open              = 0u;
+    coal->open_pass.valid            = 0u;
+    coal->open_pass.has_ext          = 0u;
     coal->last_pass_had_draws        = 0u;
     coal->last_pass_had_side_effects = 0u;
     coal->last_pass_extra_cnt        = 0u;
@@ -171,16 +179,33 @@ void vk_pass_coalesce_quiesce(vk_pass_coalesce_t *coal, uint32_t flags) {
     }
 }
 
+static void coal_reset_live_color_map(vk_pass_coalesce_t *coal) {
+    if (!coal || !coal->mrt_sup.map_non_identity) return;
+    struct bs_core_cmd_enc *enc = coal_enc(coal);
+    if (enc && coal->d.rg && coal->d.pass_fusion && coal->d.pass_fusion->emit_color_attachment_map) {
+        (void)coal->d.pass_fusion->emit_color_attachment_map(coal->d.rg, enc, 0u, NULL);
+        coal->mrt_sup.map_non_identity = 0u;
+    } else if (coal->deferred_open) {
+        coal_end_pass(coal);
+        coal_clear_deferred_state(coal);
+        coal->mrt_sup.map_non_identity = 0u;
+    }
+}
+
 void vk_pass_coalesce_flush_mrt_sup(vk_pass_coalesce_t *coal) {
     if (!coal) return;
     if (coal->mrt_sup.pending_end_pass) {
         coal_end_pass(coal);
         coal->mrt_sup.pending_end_pass = 0u;
+        coal->mrt_sup.map_non_identity = 0u;
         coal_clear_deferred_state(coal);
+    } else if (coal->deferred_open) {
+        coal_reset_live_color_map(coal);
     }
     coal->mrt_sup.valid            = 0u;
     coal->mrt_sup.active_in_subset = 0u;
     coal->mrt_sup.standin_allowed  = 0u;
+    coal->mrt_sup.map_non_identity = 0u;
 }
 
 void vk_pass_coalesce_break_deferred(vk_pass_coalesce_t *coal) {
@@ -188,6 +213,7 @@ void vk_pass_coalesce_break_deferred(vk_pass_coalesce_t *coal) {
     if (coal->deferred_open) {
         coal_end_pass(coal);
         coal_clear_deferred_state(coal);
+        coal->mrt_sup.map_non_identity = 0u;
     }
 }
 
@@ -225,39 +251,192 @@ void vk_pass_coalesce_on_end_frame(vk_pass_coalesce_t *coal) {
     coal->mrt_sup.valid            = 0u;
     coal->mrt_sup.pending_end_pass = 0u;
     coal->mrt_sup.active_in_subset = 0u;
+    coal->mrt_sup.map_non_identity = 0u;
     coal->mrt_sup.standin_allowed  = 0u;
+    uint64_t fn = coal_frame_n(coal);
+    for (uint32_t i = 0u; i < coal->att_fb_cnt; i++) {
+        p_vk_images_release_transient_slot(coal->d.tex, coal->att_fb[i].st_slot, fn);
+    }
+    for (uint32_t i = 0u; i < coal->stage3d_cnt; i++) {
+        p_vk_images_release_transient_slot(coal->d.tex, coal->stage3d[i].st_slot, fn);
+    }
     coal->stage3d_cnt              = 0u;
     coal->att_fb_cnt               = 0u;
 }
 
 /* ============================================================================
- * MRT-Superset Coalescing (Slice P4)
+ * MRT-Superset / Subset / Permutation Fusion via Anvil Pass Fusion Doorway
  * ============================================================================ */
 
+static uint32_t coal_resolve_color_fmt(const vk_pass_coalesce_t *coal, uint32_t vtex, uint32_t hint_fmt) {
+    if (hint_fmt != 0u && hint_fmt != 0xFFFFFFFFu) return hint_fmt;
+    vk_tex_info_t ti;
+    if (vtex != 0u && p_vk_images_get_info(coal->d.tex, vtex, &ti) && ti.pixel_format != 0u) {
+        return ti.pixel_format;
+    }
+    return p_vk_images_swapchain_mtl_fmt(coal->d.tex);
+}
+
+static void coal_fill_depth_sig(const vk_pass_coalesce_t *coal, uint32_t vtex, uint32_t phys_slot,
+                                uint32_t depth_load_action, bs_pass_sig_t *sig) {
+    if (phys_slot == 0u) return;
+    uint32_t mf = 252u;
+    vk_tex_info_t dti;
+    if (vtex != 0u && p_vk_images_get_info(coal->d.tex, vtex, &dti) && dti.pixel_format != 0u) {
+        mf = dti.pixel_format;
+    }
+    int no_d = (depth_load_action & BS_CORE_DS_LOAD_NO_DEPTH) != 0u;
+    int no_s = (depth_load_action & BS_CORE_DS_LOAD_NO_STENCIL) != 0u;
+    sig->depth_fmt   = (!no_d && mf != 253u) ? (uint16_t)mf : 0u;
+    sig->stencil_fmt = (!no_s && (mf == 253u || mf == 255u || mf == 260u)) ? (uint16_t)mf : 0u;
+}
+
+static void coal_fill_pass_ids(const vk_pass_coalesce_t *coal, const bs_core_pass_desc_t *bp,
+                               bs_anvil_pass_ids_t *ids) {
+    (void)bs_mem_zero(coal->mem, ids, sizeof(*ids));
+    if (bp->color_tex_slot == 0u) {
+        ids->color_is_drawable = 1u;
+        ids->color_requested   = 1u;
+    } else if (bp->color_tex_slot != 0xFFFFFFFFu) {
+        ids->color_id        = p_vk_images_resolve_id(coal->d.tex, bp->color_tex_slot, bp->color_tex_gen);
+        ids->color_requested = 1u;
+    }
+    if (bp->resolve_tex_slot != 0u) {
+        ids->resolve_id        = p_vk_images_resolve_id(coal->d.tex, bp->resolve_tex_slot, bp->resolve_tex_gen);
+        ids->resolve_requested = 1u;
+    }
+    if (bp->depth_tex_slot != 0u) {
+        ids->depth_id        = p_vk_images_resolve_id(coal->d.tex, bp->depth_tex_slot, bp->depth_tex_gen);
+        ids->depth_requested = 1u;
+    }
+    uint32_t ec = (bp->extra_color_count < BS_CORE_MAX_COLOR_ATTS)
+                      ? bp->extra_color_count : (BS_CORE_MAX_COLOR_ATTS - 1u);
+    for (uint32_t ei = 0u; ei < ec; ei++) {
+        if (bp->extra_colors[ei].tex_slot != 0u) {
+            ids->extra_ids[ei]       = p_vk_images_resolve_id(coal->d.tex, bp->extra_colors[ei].tex_slot,
+                                                              bp->extra_colors[ei].tex_gen);
+            ids->extra_requested[ei] = 1u;
+        }
+        if (bp->extra_colors[ei].resolve_tex_slot != 0u) {
+            ids->extra_resolve_ids[ei]       = p_vk_images_resolve_id(coal->d.tex,
+                                                                      bp->extra_colors[ei].resolve_tex_slot,
+                                                                      bp->extra_colors[ei].resolve_tex_gen);
+            ids->extra_resolve_requested[ei] = 1u;
+        }
+    }
+}
+
+static int coal_build_cand_spec(const vk_pass_coalesce_t *coal, const vk_cmd_begin_pass_t *c,
+                                const vk_pass_ops_decoded_t *ops, uint32_t ec,
+                                bs_core_pass_desc_t *nd, bs_anvil_pass_ids_t *nids,
+                                bs_pass_sig_t *nsig, vk_pass_coalesce_mrt_out_t *out) {
+    (void)bs_mem_zero(coal->mem, nd, sizeof(*nd));
+    (void)bs_mem_zero(coal->mem, nsig, sizeof(*nsig));
+    (void)bs_mem_zero(coal->mem, out, sizeof(*out));
+    nd->flags = c->mip_slice_flags;
+    uint32_t sc = c->sample_count;
+    if (c->color_slot != 0u) {
+        uint32_t cs = 0u, cg = 0u;
+        coal_resolve_tex(coal, c->color_slot, c->color_gen, &cs, &cg);
+        nd->color_tex_slot = cs;
+        nd->color_tex_gen  = cg;
+        nd->load_action    = ops->color_load;
+        nd->store_action   = ops->color_store;
+        uint32_t fmt0      = coal_resolve_color_fmt(coal, c->color_slot, c->color_fmt);
+        nsig->color_fmts[0] = (uint16_t)fmt0;
+        out->color_fmt      = fmt0;
+        if (sc == 0u) sc = p_vk_images_sample_count(coal->d.tex, c->color_slot);
+    } else {
+        nd->color_tex_slot = 0xFFFFFFFFu;
+        out->color_fmt     = 0xFFFFFFFFu;
+    }
+    nd->extra_color_count = ec;
+    out->extra_cnt        = ec;
+    for (uint32_t ei = 0u; ei < ec; ei++) {
+        uint32_t ev = c->extra_colors[ei].tex_slot;
+        if (ev == 0u) continue;
+        if (c->extra_colors[ei].resolve_tex_slot != 0u ||
+            (c->extra_colors[ei].load_action & 3u) == BS_CORE_LOAD_CLEAR) {
+            return 0;
+        }
+        uint32_t ps = 0u, pg = 0u;
+        coal_resolve_tex(coal, ev, c->extra_colors[ei].tex_gen, &ps, &pg);
+        nd->extra_colors[ei]          = c->extra_colors[ei];
+        nd->extra_colors[ei].tex_slot = ps;
+        nd->extra_colors[ei].tex_gen  = pg;
+        uint32_t sa                   = c->extra_colors[ei].store_action;
+        nd->extra_colors[ei].store_action =
+            (sa & 0x10u) ? (sa & 0xFu) : ((sa == 0u) ? BS_CORE_STORE_STORE : (sa & 3u));
+        uint32_t ef                  = coal_resolve_color_fmt(coal, ev, 0u);
+        nsig->color_fmts[ei + 1u]    = (uint16_t)ef;
+        out->extra_fmts[ei]          = ef;
+        if (sc == 0u) sc = p_vk_images_sample_count(coal->d.tex, ev);
+    }
+    if (c->depth_slot != 0u) {
+        uint32_t ds = 0u, dg = 0u;
+        coal_resolve_tex(coal, c->depth_slot, c->depth_gen, &ds, &dg);
+        nd->depth_tex_slot     = ds;
+        nd->depth_tex_gen      = dg;
+        nd->depth_load_action  = ops->depth_load |
+                                 (c->stencil_pack & (BS_CORE_DS_LOAD_NO_STENCIL | BS_CORE_DS_LOAD_NO_DEPTH));
+        nd->depth_store_action = ops->depth_store;
+        if (ops->stencil_valid) {
+            nd->depth_load_action  |= BS_CORE_DS_LOAD_STENCIL_VALID | (ops->stencil_load << 4);
+            nd->depth_store_action |= BS_CORE_DS_LOAD_STENCIL_VALID | (ops->stencil_store << 4);
+        }
+        coal_fill_depth_sig(coal, c->depth_slot, ds, nd->depth_load_action, nsig);
+        if (sc == 0u) sc = p_vk_images_sample_count(coal->d.tex, c->depth_slot);
+    }
+    if (sc == 0u) sc = 1u;
+    nsig->valid        = 1u;
+    nsig->sample_count = (uint8_t)sc;
+    out->sample_count  = sc;
+    coal_fill_pass_ids(coal, nd, nids);
+    return 1;
+}
+
 int vk_pass_coalesce_try_mrt_subset(vk_pass_coalesce_t *coal,
-                                    const vk_pass_coalesce_mrt_query_t *q) {
-    if (!coal || !q || !q->c || !q->psr || !coal->mrt_sup.valid ||
-        (!coal->deferred_open && !coal->mrt_sup.pending_end_pass)) return 0;
+                                    const vk_pass_coalesce_mrt_query_t *q,
+                                    vk_pass_coalesce_mrt_out_t *out) {
+    if (!coal || !q || !q->c || !q->psr || !out || !coal->mrt_sup.valid ||
+        (!coal->deferred_open && !coal->mrt_sup.pending_end_pass) ||
+        !coal->d.pass_fusion || !coal->d.pass_fusion->plan_pass_fusion ||
+        !coal->d.pass_fusion->emit_color_attachment_map) {
+        return 0;
+    }
     const vk_cmd_begin_pass_t *c = q->c;
     vk_pass_ops_decoded_t ops;
     vk_cmd_decode_pass_ops(c, &ops);
-    if (q->post_clr_mask != 0u || q->psr->pass_has_u8_widen || q->psr->pass_has_prescan_comp ||
+    uint32_t ec = (c->extra_color_count < BS_CORE_MAX_COLOR_ATTS)
+                      ? c->extra_color_count : (BS_CORE_MAX_COLOR_ATTS - 1u);
+    while (ec > 0u && c->extra_colors[ec - 1u].tex_slot == 0u) ec--;
+    int pend_clrs = (coal->d.anvil_stream && coal->d.frame &&
+                     coal->d.frame->stream_has_pending_clears &&
+                     coal->d.frame->stream_has_pending_clears(coal->d.anvil_stream)) ? 1 : 0;
+    if (pend_clrs || q->post_clr_mask != 0u || q->psr->pass_has_u8_widen || q->psr->pass_has_prescan_comp ||
         q->psr->pass_frag_barrier_cnt > 0u || q->psr->pass_has_set_locs || q->psr->pass_has_sample_locs ||
-        q->psr->pass_uses_occ_query ||
-        c->extra_color_count != 0u ||
-        c->color_slot == 0u || c->resolve_slot != 0u || c->depth_resolve_slot != 0u || c->layer_count > 1u ||
-        ops.any_clears) {
+        q->psr->pass_uses_occ_query || (c->color_slot == 0u && ec == 0u) ||
+        c->resolve_slot != 0u || c->depth_resolve_slot != 0u || c->layer_count > 1u ||
+        ops.any_clears || q->vw != coal->mrt_sup.w || q->vh != coal->mrt_sup.h) {
         coal->stats.mrt_subset_reject_shape++;
         return 0;
     }
-    uint32_t cs = 0u, cg = 0u, ds = 0u, dg = 0u;
-    coal_resolve_tex(coal, c->color_slot, c->color_gen, &cs, &cg);
-    if (c->depth_slot != 0u) coal_resolve_tex(coal, c->depth_slot, c->depth_gen, &ds, &dg);
-    uint32_t sc = c->sample_count ? c->sample_count : 1u;
-    if (cs != coal->mrt_sup.color_phys_slot || cg != coal->mrt_sup.color_phys_gen ||
-        ds != coal->mrt_sup.depth_phys_slot || dg != coal->mrt_sup.depth_phys_gen ||
-        q->vw != coal->mrt_sup.w || q->vh != coal->mrt_sup.h ||
-        sc != coal->mrt_sup.samples || c->mip_slice_flags != coal->mrt_sup.mip_slice_flags) {
+    bs_core_pass_desc_t nd;
+    bs_anvil_pass_ids_t nids;
+    bs_pass_sig_t nsig;
+    if (!coal_build_cand_spec(coal, c, &ops, ec, &nd, &nids, &nsig, out)) {
+        coal->stats.mrt_subset_reject_shape++;
+        return 0;
+    }
+    bs_anvil_pass_spec_t open_sp = {
+        &coal->mrt_sup.sig, &coal->mrt_sup.bp,
+        coal->mrt_sup.has_ext ? &coal->mrt_sup.ext : NULL, &coal->mrt_sup.ids
+    };
+    bs_anvil_pass_spec_t next_sp = { &nsig, &nd, NULL, &nids };
+    bs_anvil_fusion_plan_t plan;
+    int fkind = coal->d.pass_fusion->plan_pass_fusion(coal->d.rg, &open_sp, &next_sp,
+                                                      BS_ANVIL_FUSE_LIVE_ENCODER, &plan);
+    if (fkind != BS_ANVIL_FUSE_SUBSET && fkind != BS_ANVIL_FUSE_EXACT) {
         coal->stats.mrt_subset_reject_shape++;
         return 0;
     }
@@ -274,43 +453,73 @@ int vk_pass_coalesce_try_mrt_subset(vk_pass_coalesce_t *coal,
         coal->stats.mrt_subset_reject_live++;
         return 0;
     }
+    struct bs_core_cmd_enc *enc = coal_enc(coal);
+    if (!enc) {
+        coal->stats.mrt_subset_reject_shape++;
+        return 0;
+    }
+    if (plan.needs_color_map) {
+        (void)coal->d.pass_fusion->emit_color_attachment_map(coal->d.rg, enc,
+                                                             plan.map_count, plan.logical_to_physical);
+        coal->mrt_sup.map_non_identity = 1u;
+    } else if (coal->mrt_sup.map_non_identity) {
+        (void)coal->d.pass_fusion->emit_color_attachment_map(coal->d.rg, enc, 0u, NULL);
+        coal->mrt_sup.map_non_identity = 0u;
+    }
+    out->flex_map_active = plan.needs_color_map ? 1u : 0u;
+    out->map_count       = plan.map_count;
+    (void)bs_mem_copy(coal->mem, out->l2p, sizeof(out->l2p),
+                      plan.logical_to_physical, sizeof(plan.logical_to_physical));
     coal->mrt_sup.pending_end_pass = 0u;
-    coal->mrt_sup.active_in_subset = 1u;
+    coal->mrt_sup.active_in_subset = plan.needs_color_map ? 1u : 0u;
     coal->stats.mrt_subset_coalesced++;
     return 1;
 }
 
 void vk_pass_coalesce_record_mrt_sup(vk_pass_coalesce_t *coal,
                                      const vk_pass_coalesce_mrt_rec_t *r) {
-    if (!coal || !r || !r->c || !r->bp || !r->extra_vtex_slots || !r->extra_log_slots) return;
+    if (!coal || !r || !r->c || !r->bp || !r->ext || !r->ext->support_color_attachment_map ||
+        !r->extra_vtex_slots || !r->extra_log_slots || !r->extra_fmts) {
+        return;
+    }
     const bs_core_pass_desc_t *bp = r->bp;
     if (bp->extra_color_count == 0u || bp->color_tex_slot == 0xFFFFFFFFu ||
         bp->resolve_tex_slot != 0u || r->dyn_extra_res_cnt > 0u) return;
-    for (uint32_t ei = 0u; ei < bp->extra_color_count; ei++) {
+    bs_pass_sig_t sig;
+    (void)bs_mem_zero(coal->mem, &sig, sizeof(sig));
+    sig.valid        = 1u;
+    sig.sample_count = (uint8_t)(r->pass_sample_count ? r->pass_sample_count : 1u);
+    sig.color_fmts[0] = (uint16_t)coal_resolve_color_fmt(coal, r->c->color_slot, r->color_fmt);
+    coal_fill_depth_sig(coal, r->c->depth_slot, bp->depth_tex_slot, bp->depth_load_action, &sig);
+    for (uint32_t ei = 0u; ei < bp->extra_color_count && ei < BS_CORE_MAX_COLOR_ATTS - 1u; ei++) {
         if (bp->extra_colors[ei].resolve_tex_slot != 0u) return;
         uint32_t les_rg = r->extra_log_slots[ei];
         if (!p_vk_images_slot_is_rg_managed(les_rg)) return;
-        bs_anvil_tex_info_t lti = {0};
-        coal->d.frame->get_tex_info(coal->d.rg, les_rg, &lti);
-        if (lti.fmt == 0u) return;
+        uint32_t ef = r->extra_fmts[ei];
+        if (ef == 0u) {
+            bs_anvil_tex_info_t lti = {0};
+            coal->d.frame->get_tex_info(coal->d.rg, les_rg, &lti);
+            ef = lti.fmt;
+        }
+        if (ef == 0u) return;
         coal->mrt_sup.extra_log_slots[ei] = r->extra_vtex_slots[ei];
-        coal->mrt_sup.extra_fmts[ei]      = lti.fmt;
+        sig.color_fmts[ei + 1u]           = (uint16_t)ef;
     }
     coal->mrt_sup.valid            = 1u;
     coal->mrt_sup.pending_end_pass = 0u;
     coal->mrt_sup.active_in_subset = 0u;
-    coal->mrt_sup.color_phys_slot  = bp->color_tex_slot;
-    coal->mrt_sup.color_phys_gen   = bp->color_tex_gen;
+    coal->mrt_sup.map_non_identity = 0u;
+    coal->mrt_sup.has_ext          = 1u;
     coal->mrt_sup.color_log_slot   = r->c->color_slot;
-    coal->mrt_sup.depth_phys_slot  = bp->depth_tex_slot;
-    coal->mrt_sup.depth_phys_gen   = bp->depth_tex_gen;
     coal->mrt_sup.depth_log_slot   = r->c->depth_slot;
     coal->mrt_sup.w                = r->vw;
     coal->mrt_sup.h                = r->vh;
-    coal->mrt_sup.samples          = r->pass_sample_count;
-    coal->mrt_sup.mip_slice_flags  = r->c->mip_slice_flags;
     coal->mrt_sup.extra_cnt        = bp->extra_color_count;
     coal->mrt_sup.standin_allowed  = r->standin_allowed ? 1u : 0u;
+    coal->mrt_sup.bp               = *bp;
+    coal->mrt_sup.ext              = *r->ext;
+    coal->mrt_sup.sig              = sig;
+    coal_fill_pass_ids(coal, bp, &coal->mrt_sup.ids);
 }
 
 uint8_t vk_pass_coalesce_mrt_sup_standin_allowed(const vk_pass_coalesce_t *coal) {
@@ -394,21 +603,6 @@ uint8_t vk_pass_coalesce_eval_standin_safe(vk_pass_coalesce_t *coal,
     return allow;
 }
 
-int vk_pass_coalesce_fill_subset_fmt(const vk_pass_coalesce_t *coal,
-                                     uint32_t *out_extra_cnt,
-                                     uint32_t out_extra_fmts[BS_CORE_MAX_COLOR_ATTS - 1u]) {
-    if (!coal || !coal->mrt_sup.active_in_subset || !out_extra_cnt || !out_extra_fmts) return 0;
-    *out_extra_cnt = coal->mrt_sup.extra_cnt;
-    bs_mem_zero(coal->mem, out_extra_fmts, (uint64_t)(BS_CORE_MAX_COLOR_ATTS - 1u) * sizeof(uint32_t));
-    if (coal->mrt_sup.extra_cnt > 0u) {
-        uint32_t ec = (coal->mrt_sup.extra_cnt < BS_CORE_MAX_COLOR_ATTS)
-                          ? coal->mrt_sup.extra_cnt : (BS_CORE_MAX_COLOR_ATTS - 1u);
-        bs_mem_copy(coal->mem, out_extra_fmts, (uint64_t)(BS_CORE_MAX_COLOR_ATTS - 1u) * sizeof(uint32_t),
-                    coal->mrt_sup.extra_fmts, (uint64_t)ec * sizeof(uint32_t));
-    }
-    return 1;
-}
-
 /* ============================================================================
  * TBDR Load/Store/Depth Elision & Memoryless Attachment Demotion
  * ============================================================================ */
@@ -422,6 +616,26 @@ static void coal_demote_tex_ref(vk_pass_coalesce_t *coal, uint32_t vslot, uint32
         *io_rg = coal_tex_rg_slot(coal, vslot, vgen, io_rg_gen ? io_rg_gen : &rgen);
     }
     coal_resolve_tex(coal, vslot, vgen, io_pslot, io_pgen);
+}
+
+static void coal_update_att_memless(vk_pass_coalesce_t *coal, uint32_t vslot, uint32_t vgen,
+                                    uint32_t *io_pslot, uint32_t *io_pgen,
+                                    uint32_t *io_rg, uint32_t *io_rg_gen, int needs_vram) {
+    int is_ml = (io_rg && p_vk_images_slot_is_rg_managed(*io_rg) &&
+                 coal->d.frame->tex_is_memoryless(coal->d.rg, *io_rg)) ? 1 : 0;
+    if (needs_vram) {
+        if (is_ml) coal_demote_tex_ref(coal, vslot, vgen, io_pslot, io_pgen, io_rg, io_rg_gen);
+        else       p_vk_images_note_pass_use(coal->d.tex, vslot, 0);
+        return;
+    }
+    if (!is_ml && p_vk_images_try_promote_memless(coal->d.tex, vslot)) {
+        if (io_rg) {
+            uint32_t rgen = vgen;
+            *io_rg = coal_tex_rg_slot(coal, vslot, vgen, io_rg_gen ? io_rg_gen : &rgen);
+        }
+        coal_resolve_tex(coal, vslot, vgen, io_pslot, io_pgen);
+    }
+    p_vk_images_note_pass_use(coal->d.tex, vslot, 1);
 }
 
 static void coal_demote_memoryless_bp(vk_pass_coalesce_t *coal, vk_pass_coalesce_tbdr_ctx_t *tctx,
@@ -443,13 +657,10 @@ static void coal_demote_memoryless_bp(vk_pass_coalesce_t *coal, vk_pass_coalesce
     if (c->color_slot != 0u && bp->color_tex_slot != 0xFFFFFFFFu) {
         int live_c0 = ((bp->store_action & 3u) == BS_CORE_STORE_STORE && !c0_dead &&
                        !(bp->resolve_tex_slot != 0u && !c0_used));
-        if (force_store || (bp->load_action & 3u) == BS_CORE_LOAD_LOAD || live_c0) {
-            coal_demote_tex_ref(coal, c->color_slot, c->color_gen,
+        int need_vram = (force_store || (bp->load_action & 3u) == BS_CORE_LOAD_LOAD || live_c0) ? 1 : 0;
+        coal_update_att_memless(coal, c->color_slot, c->color_gen,
                                 &bp->color_tex_slot, &bp->color_tex_gen,
-                                tctx->io_c0_rg, tctx->io_c0_rg_gen);
-        } else {
-            p_vk_images_note_memless_pass(coal->d.tex, c->color_slot);
-        }
+                                tctx->io_c0_rg, tctx->io_c0_rg_gen, need_vram);
     }
     for (uint32_t ei = 0u; ei < bp->extra_color_count && ei < BS_CORE_MAX_COLOR_ATTS - 1u; ei++) {
         if (c->extra_colors[ei].resolve_tex_slot != 0u && bp->extra_colors[ei].resolve_tex_slot != 0u) {
@@ -459,27 +670,22 @@ static void coal_demote_memoryless_bp(vk_pass_coalesce_t *coal, vk_pass_coalesce
                                 &bp->extra_colors[ei].resolve_tex_gen, NULL, NULL);
         }
         uint32_t es = tctx->extra_vtex_slots[ei];
+        if (es == 0u) continue;
         int live_e = ((bp->extra_colors[ei].store_action & 3u) == BS_CORE_STORE_STORE &&
                       !(extra_dead_mask & (1u << ei)));
-        if (es != 0u && (force_store || (bp->extra_colors[ei].load_action & 3u) == BS_CORE_LOAD_LOAD || live_e)) {
-            coal_demote_tex_ref(coal, es, c->extra_colors[ei].tex_gen,
+        int need_vram = (force_store || (bp->extra_colors[ei].load_action & 3u) == BS_CORE_LOAD_LOAD || live_e) ? 1 : 0;
+        coal_update_att_memless(coal, es, c->extra_colors[ei].tex_gen,
                                 &bp->extra_colors[ei].tex_slot, &bp->extra_colors[ei].tex_gen,
-                                &tctx->io_extra_log_slots[ei], NULL);
-        } else if (es != 0u) {
-            p_vk_images_note_memless_pass(coal->d.tex, es);
-        }
+                                &tctx->io_extra_log_slots[ei], NULL, need_vram);
     }
     if (c->depth_slot != 0u && bp->depth_tex_slot != 0u) {
         int sld = ((bp->depth_load_action & 0x100u) != 0u && (((bp->depth_load_action >> 4) & 3u) == BS_CORE_LOAD_LOAD));
         int sst = ((bp->depth_store_action & 0x100u) != 0u && (((bp->depth_store_action >> 4) & 3u) == BS_CORE_STORE_STORE));
         int live_d = (((bp->depth_store_action & 3u) == BS_CORE_STORE_STORE || sst) && !d_dead);
-        if (force_store || (bp->depth_load_action & 3u) == BS_CORE_LOAD_LOAD || sld || live_d) {
-            coal_demote_tex_ref(coal, c->depth_slot, c->depth_gen,
+        int need_vram = (force_store || (bp->depth_load_action & 3u) == BS_CORE_LOAD_LOAD || sld || live_d) ? 1 : 0;
+        coal_update_att_memless(coal, c->depth_slot, c->depth_gen,
                                 &bp->depth_tex_slot, &bp->depth_tex_gen,
-                                tctx->io_d_rg, tctx->io_d_rg_gen);
-        } else {
-            p_vk_images_note_memless_pass(coal->d.tex, c->depth_slot);
-        }
+                                tctx->io_d_rg, tctx->io_d_rg_gen, need_vram);
     }
 }
 
@@ -493,6 +699,7 @@ int vk_pass_coalesce_prepare_ds_resolve(vk_pass_coalesce_t *coal,
     int has_r = p_vk_images_get_info(coal->d.tex, c->depth_resolve_slot, &rti);
     if (has_d && has_r && dti.pixel_format == 260u &&
         (rti.pixel_format == 252u || rti.pixel_format == 253u)) {
+        if (coal->deferred_open) vk_pass_coalesce_break_deferred(coal);
         p_vk_images_demote_memoryless(coal->d.tex, c->depth_resolve_slot);
         uint32_t rmip = c->depth_resolve_mip_slc & 0xFu;
         uint32_t rw = (rti.width  >> rmip) ? (rti.width  >> rmip) : 1u;
@@ -1019,6 +1226,9 @@ void vk_pass_coalesce_stage_end(vk_pass_coalesce_t *coal) {
                                               BS_CORE_STAGE_OBJECT_BIT | BS_CORE_STAGE_MESH_BIT |
                                               BS_CORE_STAGE_DISPATCH_BIT | BS_CORE_STAGE_BLIT_BIT);
         }
+        for (uint32_t i = 0u; i < coal->att_fb_cnt; i++) {
+            p_vk_images_release_transient_slot(coal->d.tex, coal->att_fb[i].st_slot, coal_frame_n(coal));
+        }
         coal->att_fb_cnt = 0u;
     }
     if (coal->stage3d_cnt == 0u) return;
@@ -1043,6 +1253,9 @@ void vk_pass_coalesce_stage_end(vk_pass_coalesce_t *coal) {
                                           BS_CORE_STAGE_FRAGMENT_BIT | BS_CORE_STAGE_VERTEX_BIT |
                                           BS_CORE_STAGE_OBJECT_BIT | BS_CORE_STAGE_MESH_BIT |
                                           BS_CORE_STAGE_DISPATCH_BIT | BS_CORE_STAGE_BLIT_BIT);
+    }
+    for (uint32_t i = 0u; i < coal->stage3d_cnt; i++) {
+        p_vk_images_release_transient_slot(coal->d.tex, coal->stage3d[i].st_slot, coal_frame_n(coal));
     }
     coal->stage3d_cnt = 0u;
 }
@@ -1087,17 +1300,16 @@ void vk_pass_coalesce_optimize_tbdr(vk_pass_coalesce_t *coal,
         *tctx->io_d_rg = 0u;
     }
     uint32_t c0_rg = *tctx->io_c0_rg;
-    int c0_is_memless = (p_vk_images_slot_is_rg_managed(c0_rg) &&
-                         coal->d.frame->tex_is_memoryless(coal->d.rg, c0_rg));
     vk_tex_info_t c0_ti;
     int c0_expl_trans = (c->color_slot != 0u && p_vk_images_get_info(coal->d.tex, c->color_slot, &c0_ti) &&
                          c0_ti.explicit_transient != 0u) ? 1 : 0;
     int c0_dead_res = (bp->resolve_tex_slot != 0u && bp->store_action == BS_CORE_STORE_STORE &&
-                       c->color_slot != 0u && c0_is_memless &&
+                       c->color_slot != 0u &&
                        (c0_expl_trans ||
-                        vk_cmd_liveness_overwritten_before_read(coal->d.liveness, tctx->base, tctx->after_off,
-                                                                tctx->byte_len, c->color_slot,
-                                                                tctx->bound_ds, tctx->bound_comp_ds)));
+                        (p_vk_images_slot_is_rg_managed(c0_rg) &&
+                         vk_cmd_liveness_overwritten_before_read(coal->d.liveness, tctx->base, tctx->after_off,
+                                                                 tctx->byte_len, c->color_slot,
+                                                                 tctx->bound_ds, tctx->bound_comp_ds))));
     int c0_used = c0_dead_res ? 0 : 1;
     int d_dead  = (bp->depth_tex_slot != 0u && (bp->depth_store_action & 3u) == BS_CORE_STORE_STORE && c->depth_slot != 0u)
         ? vk_cmd_liveness_overwritten_before_read(coal->d.liveness, tctx->base, tctx->after_off, tctx->byte_len, c->depth_slot,
@@ -1126,17 +1338,30 @@ void vk_pass_coalesce_optimize_tbdr(vk_pass_coalesce_t *coal,
  * Deferred Render-Pass Coalescing & Out-of-Pass Barrier Arbitration
  * ============================================================================ */
 
-static int coal_extra_atts_match_open(const vk_pass_coalesce_t *coal, const bs_core_pass_desc_t *bp) {
-    if (bp->extra_color_count != coal->last_pass_extra_cnt) return 0;
-    for (uint32_t ei = 0u; ei < bp->extra_color_count && ei < BS_CORE_MAX_COLOR_ATTS - 1u; ei++) {
-        if ((bp->extra_colors[ei].load_action & 3u) == BS_CORE_LOAD_CLEAR ||
-            bp->extra_colors[ei].tex_slot != coal->last_pass_extra_phys[ei] ||
-            bp->extra_colors[ei].tex_gen  != coal->last_pass_extra_gen[ei] ||
-            bp->extra_colors[ei].resolve_tex_slot != coal->last_pass_extra_res_phys[ei]) {
-            return 0;
-        }
+static void coal_build_open_sig_ids(const vk_pass_coalesce_t *coal,
+                                    const vk_cmd_begin_pass_t *c,
+                                    const bs_core_pass_desc_t *bp,
+                                    uint32_t color_fmt, uint32_t sample_count,
+                                    const uint32_t *extra_fmts,
+                                    bs_anvil_pass_ids_t *out_ids,
+                                    bs_pass_sig_t *out_sig) {
+    (void)bs_mem_zero(coal->mem, out_sig, sizeof(*out_sig));
+    out_sig->valid        = 1u;
+    out_sig->sample_count = (uint8_t)(sample_count ? sample_count : 1u);
+    if (bp->color_tex_slot != 0xFFFFFFFFu) {
+        out_sig->color_fmts[0] = (uint16_t)coal_resolve_color_fmt(coal, c ? c->color_slot : 0u, color_fmt);
     }
-    return 1;
+    uint32_t ec = (bp->extra_color_count < BS_CORE_MAX_COLOR_ATTS)
+                      ? bp->extra_color_count : (BS_CORE_MAX_COLOR_ATTS - 1u);
+    for (uint32_t ei = 0u; ei < ec; ei++) {
+        if (bp->extra_colors[ei].tex_slot == 0u) continue;
+        uint32_t ef = (extra_fmts && extra_fmts[ei] != 0u)
+                          ? extra_fmts[ei]
+                          : coal_resolve_color_fmt(coal, c ? c->extra_colors[ei].tex_slot : 0u, 0u);
+        out_sig->color_fmts[ei + 1u] = (uint16_t)ef;
+    }
+    coal_fill_depth_sig(coal, c ? c->depth_slot : 0u, bp->depth_tex_slot, bp->depth_load_action, out_sig);
+    coal_fill_pass_ids(coal, bp, out_ids);
 }
 
 void vk_pass_coalesce_prepare_open(vk_pass_coalesce_t *coal,
@@ -1147,18 +1372,36 @@ void vk_pass_coalesce_prepare_open(vk_pass_coalesce_t *coal,
     uint8_t want_occ = *io_want_occ;
     int occ_compat = (want_occ == coal->last_pass_uses_occ) ||
                      (coal->last_pass_uses_occ != 0u && want_occ == 0u);
+    int anvil_exact = 0;
+    if (coal->open_pass.valid && occ_compat &&
+        coal->d.pass_fusion && coal->d.pass_fusion->plan_pass_fusion) {
+        bs_anvil_pass_ids_t nids;
+        bs_pass_sig_t nsig;
+        coal_build_open_sig_ids(coal, chk->c, bp, chk->color_fmt, chk->sample_count,
+                                chk->extra_fmts, &nids, &nsig);
+        bs_core_pass_ext_t oext, next;
+        const bs_core_pass_ext_t *oext_p = NULL, *next_p = NULL;
+        if (coal->open_pass.has_ext) {
+            oext = coal->open_pass.ext;
+            oext.visibility_buf_slot = 0u; oext.visibility_type = 0u;
+            oext_p = &oext;
+        }
+        if (chk->ext) {
+            next = *chk->ext;
+            next.visibility_buf_slot = 0u; next.visibility_type = 0u;
+            next_p = &next;
+        }
+        bs_anvil_pass_spec_t open_sp = { &coal->open_pass.sig, &coal->open_pass.bp, oext_p, &coal->open_pass.ids };
+        bs_anvil_pass_spec_t next_sp = { &nsig, bp, next_p, &nids };
+        bs_anvil_fusion_plan_t plan;
+        int fkind = coal->d.pass_fusion->plan_pass_fusion(coal->d.rg, &open_sp, &next_sp,
+                                                          BS_ANVIL_FUSE_LIVE_ENCODER, &plan);
+        anvil_exact = (fkind == BS_ANVIL_FUSE_EXACT) ? 1 : 0;
+    }
     int safe_to_coalesce =
         (!coal->d.strict_sync && !chk->psr->pass_has_u8_widen && !chk->psr->pass_has_prescan_comp &&
-         chk->c->depth_resolve_slot == 0u &&
-         chk->dyn_extra_res_cnt == 0u &&
-         coal_extra_atts_match_open(coal, bp) &&
-         bp->color_tex_slot == coal->last_pass_color_phys &&
-         bp->depth_tex_slot == coal->last_pass_depth_phys &&
-         bp->flags == coal->last_pass_flags &&
-         bp->resolve_tex_slot == coal->last_pass_resolve_phys &&
-         occ_compat &&
-         (bp->load_action & 3u) != BS_CORE_LOAD_CLEAR &&
-         !chk->depth_is_clr &&
+         chk->c->depth_resolve_slot == 0u && chk->dyn_extra_res_cnt == 0u &&
+         anvil_exact && occ_compat && !chk->depth_is_clr &&
          (!coal->last_pass_had_draws ||
           (!chk->pass_samples_tex_hazard && !chk->psr->pass_has_side_effects &&
            !coal->last_pass_had_side_effects)));
@@ -1166,6 +1409,7 @@ void vk_pass_coalesce_prepare_open(vk_pass_coalesce_t *coal,
         coal->stats.deferred_break_unsafe++;
         vk_pass_coalesce_break_deferred(coal);
     } else {
+        coal_reset_live_color_map(coal);
         if (coal->last_pass_uses_occ != 0u && want_occ == 0u) *io_want_occ = 1u;
         coal->stats.deferred_coalesced++;
     }
@@ -1184,25 +1428,31 @@ void vk_pass_coalesce_record_open(vk_pass_coalesce_t *coal,
     coal->last_pass_depth_phys       = bp->depth_tex_slot;
     coal->last_pass_color_vtex       = rec->c->color_slot;
     coal->last_pass_depth_vtex       = rec->c->depth_slot;
-    coal->last_pass_flags            = bp->flags;
-    coal->last_pass_resolve_phys     = bp->resolve_tex_slot;
     for (uint32_t ei = 0u; ei < bp->extra_color_count && ei < BS_CORE_MAX_COLOR_ATTS - 1u; ei++) {
-        coal->last_pass_extra_phys[ei]     = bp->extra_colors[ei].tex_slot;
-        coal->last_pass_extra_gen[ei]      = bp->extra_colors[ei].tex_gen;
-        coal->last_pass_extra_vtex[ei]     = rec->extra_vtex_slots ? rec->extra_vtex_slots[ei] : 0u;
-        coal->last_pass_extra_res_phys[ei] = bp->extra_colors[ei].resolve_tex_slot;
+        coal->last_pass_extra_phys[ei] = bp->extra_colors[ei].tex_slot;
+        coal->last_pass_extra_vtex[ei] = rec->extra_vtex_slots ? rec->extra_vtex_slots[ei] : 0u;
     }
+    coal->open_pass.valid   = 1u;
+    coal->open_pass.bp      = *bp;
+    coal->open_pass.has_ext = rec->ext ? 1u : 0u;
+    if (rec->ext) coal->open_pass.ext = *rec->ext;
+    else          (void)bs_mem_zero(coal->mem, &coal->open_pass.ext, sizeof(coal->open_pass.ext));
+    coal_build_open_sig_ids(coal, rec->c, bp, rec->color_fmt, rec->sample_count,
+                            rec->extra_fmts, &coal->open_pass.ids, &coal->open_pass.sig);
 }
 
 void vk_pass_coalesce_sync_open_desc(vk_pass_coalesce_t *coal,
                                      const bs_core_pass_desc_t *bp) {
     if (!coal || !bp) return;
-    coal->last_pass_flags        = bp->flags;
-    coal->last_pass_resolve_phys = bp->resolve_tex_slot;
+    coal->last_pass_extra_cnt  = bp->extra_color_count;
+    coal->last_pass_color_phys = bp->color_tex_slot;
+    coal->last_pass_depth_phys = bp->depth_tex_slot;
     for (uint32_t ei = 0u; ei < BS_CORE_MAX_COLOR_ATTS - 1u; ei++) {
-        coal->last_pass_extra_phys[ei]     = bp->extra_colors[ei].tex_slot;
-        coal->last_pass_extra_gen[ei]      = bp->extra_colors[ei].tex_gen;
-        coal->last_pass_extra_res_phys[ei] = bp->extra_colors[ei].resolve_tex_slot;
+        coal->last_pass_extra_phys[ei] = bp->extra_colors[ei].tex_slot;
+    }
+    if (coal->open_pass.valid) {
+        coal->open_pass.bp = *bp;
+        coal_fill_pass_ids(coal, bp, &coal->open_pass.ids);
     }
 }
 
@@ -1214,6 +1464,7 @@ void vk_pass_coalesce_on_end_pass(vk_pass_coalesce_t *coal,
         coal_clear_deferred_state(coal);
         coal->mrt_sup.valid            = 0u;
         coal->mrt_sup.pending_end_pass = 0u;
+        coal->mrt_sup.map_non_identity = 0u;
     } else if (was_in_pass) {
         coal->deferred_open = 1u;
     }

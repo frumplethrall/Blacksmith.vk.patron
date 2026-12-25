@@ -22,8 +22,9 @@
 extern "C" {
 #endif
 
-typedef struct bs_forge_frame_contract_v1  bs_forge_frame_contract_v1_t;
-typedef struct bs_forge_shader_contract_v1 bs_forge_shader_contract_v1_t;
+typedef struct bs_forge_frame_contract_v1     bs_forge_frame_contract_v1_t;
+typedef struct bs_forge_frame_pass_fusion_v1  bs_forge_frame_pass_fusion_v1_t;
+typedef struct bs_forge_shader_contract_v1    bs_forge_shader_contract_v1_t;
 struct bs_core_cmd_enc;
 typedef struct p_vk_kit_buffer            p_vk_kit_buffer_t;
 typedef struct p_vk_kit_pipe              p_vk_kit_pipe_t;
@@ -54,8 +55,9 @@ typedef struct bs_nibbler                 bs_nibbler_t;
 typedef struct vk_pass_exec vk_pass_exec_t;
 
 typedef struct vk_pass_exec_deps {
-    const bs_forge_frame_contract_v1_t  *frame;
-    const bs_forge_shader_contract_v1_t *shader_vt;
+    const bs_forge_frame_contract_v1_t    *frame;
+    const bs_forge_frame_pass_fusion_v1_t *pass_fusion;
+    const bs_forge_shader_contract_v1_t   *shader_vt;
     p_vk_kit_buffer_t                  *mm;
     p_vk_kit_pipe_t                    *pipes;
     bs_anvil_t                         *rg;
@@ -108,6 +110,7 @@ void vk_pass_exec_end_pass(vk_pass_exec_t *pe);
 void vk_pass_exec_end_rp_host(vk_pass_exec_t *pe);
 void vk_pass_exec_clear_att(vk_pass_exec_t *pe, vk_gfx_state_t *st, const vk_cmd_clear_att_t *c);
 void vk_pass_exec_set_pass_ext(vk_pass_exec_t *pe, const vk_cmd_set_pass_ext_t *c);
+void vk_pass_exec_set_parallel_stitch(vk_pass_exec_t *pe, uint32_t enc_opts);
 void vk_pass_exec_set_rendering_locs(vk_pass_exec_t *pe, vk_gfx_state_t *st, const vk_cmd_set_rendering_locs_t *c);
 uint64_t vk_pass_exec_on_barrier(vk_pass_exec_t *pe, vk_gfx_state_t *st,
                                  const vk_cmd_hdr_t *h, const vk_cmd_barrier_t *bc,

@@ -14,9 +14,10 @@
 extern "C" {
 #endif
 
-typedef struct p_vk_kit_buffer        p_vk_kit_buffer_t;
-typedef struct bs_anvil          bs_anvil_t;
-typedef struct p_vk_images        p_vk_images_t;
+typedef struct p_vk_kit_buffer                p_vk_kit_buffer_t;
+typedef struct bs_anvil                       bs_anvil_t;
+typedef struct bs_forge_frame_hsr_deferred_v1 bs_forge_frame_hsr_deferred_v1_t;
+typedef struct p_vk_images                    p_vk_images_t;
 typedef struct p_vk_descriptors       p_vk_descriptors_t;
 typedef struct p_vk_renderpass         p_vk_renderpass_t;
 typedef struct p_vk_gfx_pipes        p_vk_gfx_pipes_t;
@@ -30,9 +31,10 @@ typedef struct bs_nibbler          bs_nibbler_t;
 typedef struct p_vk_pass_sched p_vk_pass_sched_t;
 
 typedef struct p_vk_pass_sched_deps {
-    const p_vk_kit_buffer_t      *mm;
-    const bs_anvil_t        *rg;
-    const p_vk_images_t      *tex;
+    const p_vk_kit_buffer_t                *mm;
+    bs_anvil_t                             *rg;
+    const bs_forge_frame_hsr_deferred_v1_t *hsr_def;
+    const p_vk_images_t                    *tex;
     const p_vk_descriptors_t     *desc;
     const p_vk_renderpass_t       *rp;
     const p_vk_gfx_pipes_t      *pso;
@@ -123,6 +125,9 @@ typedef struct p_vk_pass_sched_stats {
     uint64_t dag_bail_len_mismatch;
     uint64_t dag_windows_capped;
     uint32_t dag_max_window_passes;
+    uint32_t pad_;
+    uint64_t hsr_reordered;
+    uint64_t hsr_opaque_hoisted;
 } p_vk_pass_sched_stats_t;
 
 /* Schedules [0..dag_prefix) of `base` (keeping [dag_prefix..byte_len) appended untouched).

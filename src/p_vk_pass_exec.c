@@ -82,6 +82,10 @@ struct vk_pass_exec {
     uint8_t  dyn_locs_remapped;
     uint8_t  dyn_flex_map_active;
     uint8_t  dyn_phys_reordered;
+    uint8_t  dyn_map_cnt;
+    uint8_t  mrt_flex_map_active;
+    uint8_t  mrt_map_cnt;
+    uint8_t  mrt_l2p[BS_CORE_MAX_COLOR_ATTS];
     uint32_t dyn_att_cnt;
     uint32_t dyn_locs[BS_CORE_MAX_COLOR_ATTS];
     uint8_t  dyn_l2p[BS_CORE_MAX_COLOR_ATTS];
@@ -92,6 +96,7 @@ struct vk_pass_exec {
     } dyn_atts[BS_CORE_MAX_COLOR_ATTS];
 
     uint32_t            active_view_mask;
+    uint32_t            par_stitch_opts;
     bs_core_pass_ext_t  mv_saved_ext;
     uint8_t             mv_saved_ext_valid;
 
@@ -185,10 +190,9 @@ static void pe_fill_pass_fmt(const vk_pass_exec_t *pe, uint8_t vp_neg, vk_pso_pa
     pf->sample_count   = pe->pass_sample_count;
     pf->vp_neg         = vp_neg ? 1u : 0u;
     pf->flex_color_map = (pe->active_pass_ext_valid && pe->active_pass_ext.support_color_attachment_map &&
-                          pe->dyn_flex_map_active) ? 1u : 0u;
+                          (pe->dyn_flex_map_active || pe->mrt_flex_map_active)) ? 1u : 0u;
     pf->allow_standin  = pe->pass_standin_allowed;
-    if (vk_pass_coalesce_fill_subset_fmt(pe->coal, &pf->extra_cnt, pf->extra_fmts)) return;
-    pf->extra_cnt = pe->pass_extra_color_count;
+    pf->extra_cnt      = pe->pass_extra_color_count;
     bs_mem_zero(NULL, pf->extra_fmts, sizeof(pf->extra_fmts));
     if (pf->extra_cnt > 0u) {
         uint32_t ec = (pf->extra_cnt < BS_CORE_MAX_COLOR_ATTS) ? pf->extra_cnt : (BS_CORE_MAX_COLOR_ATTS - 1u);
@@ -221,7 +225,7 @@ vk_pass_exec_t *vk_pass_exec_create(const vk_pass_exec_deps_t *deps) {
     };
     pe->opt = vk_pass_opt_create(&od);
     vk_pass_coalesce_deps_t cd = {
-        .frame = deps->frame, .mem = NULL, .rg = deps->rg, .anvil_stream = deps->anvil_stream,
+        .frame = deps->frame, .pass_fusion = deps->pass_fusion, .mem = NULL, .rg = deps->rg, .anvil_stream = deps->anvil_stream,
         .tex = deps->tex, .hazards = deps->hazards, .liveness = deps->liveness, .nibbler = deps->nibbler,
         .strict_sync = deps->strict_sync, .tbdr_opt = deps->tbdr_opt,
         .get_enc = deps->get_enc, .get_frame_n = deps->get_frame_n, .cb_ctx = deps->cb_ctx,
@@ -521,6 +525,7 @@ static void pe_reset_pass_flags(vk_pass_exec_t *pe) {
     pe->pass_has_occ_clear = 0u; pe->pass_is_attachmentless = 0u; pe->pass_standin_allowed = 0u; pe->pass_depth_fmt = 0u;
     pe->pass_rem_frag_barriers = 0u; pe->dyn_ren_active = 0u; pe->dyn_locs_remapped = 0u;
     pe->dyn_flex_map_active = 0u; pe->dyn_phys_reordered = 0u;
+    pe->dyn_map_cnt = 0u; pe->mrt_flex_map_active = 0u; pe->mrt_map_cnt = 0u;
     pe->dyn_att_cnt = 0u; pe->active_view_mask = 0u;
 }
 
@@ -532,6 +537,13 @@ void vk_pass_exec_reset_cmdbuf_fuse(vk_pass_exec_t *pe) {
 
 void vk_pass_exec_on_end_frame(vk_pass_exec_t *pe) {
     if (!pe) return;
+    uint64_t fn = pe_frame_n(pe);
+    for (uint32_t ri = 0u; ri < pe->dyn_extra_res_cnt; ri++) {
+        if (pe->dyn_extra_res[ri].is_int == 2u) {
+            p_vk_images_release_transient_slot(pe->d.tex, pe->dyn_extra_res[ri].src_slot, fn);
+        }
+    }
+    pe->dyn_extra_res_cnt = 0u;
     vk_pass_coalesce_on_end_frame(pe->coal);
     pe_reset_pass_flags(pe);
     pe->pend_pass_ext_valid = 0u; pe->pend_vtx_amp_count = 0u;
@@ -747,15 +759,26 @@ static void pe_mark_pass_written_hazards(vk_pass_exec_t *pe, const pe_begin_ctx_
     if (has_ycbcr && ctx->psr.pass_has_side_effects) p_vk_images_bump_all_ycbcr_epochs(pe->d.tex);
 }
 
+static void pe_emit_color_map(const vk_pass_exec_t *pe, uint32_t count, const uint8_t *l2p) {
+    struct bs_core_cmd_enc *enc = pe_enc(pe);
+    if (!enc) return;
+    if (pe->d.rg && pe->d.pass_fusion && pe->d.pass_fusion->emit_color_attachment_map) {
+        (void)pe->d.pass_fusion->emit_color_attachment_map(pe->d.rg, enc, count, l2p);
+    } else if (pe->d.frame && pe->d.frame->enc_set_color_attachment_map) {
+        pe->d.frame->enc_set_color_attachment_map(enc, count, l2p);
+    }
+}
+
 static void pe_reopen_split_pass(vk_pass_exec_t *pe, vk_gfx_state_t *st, int is_final) {
     if (!pe || !st) return;
     bs_core_pass_desc_t rbp;
     pe_prepare_split_desc(pe, is_final, &rbp);
     pe_apply_sp_to_ext(pe, pe->active_sp_cnt, pe->active_sp);
     vk_pass_exec_hal_begin_pass(pe, &rbp);
-    if (pe->dyn_flex_map_active && pe->dyn_att_cnt > 0u &&
-        pe->d.frame && pe->d.frame->enc_set_color_attachment_map) {
-        pe->d.frame->enc_set_color_attachment_map(pe_enc(pe), pe->dyn_att_cnt, pe->dyn_l2p);
+    if (pe->dyn_flex_map_active && pe->dyn_map_cnt > 0u) {
+        pe_emit_color_map(pe, pe->dyn_map_cnt, pe->dyn_l2p);
+    } else if (pe->mrt_flex_map_active && pe->mrt_map_cnt > 0u) {
+        pe_emit_color_map(pe, pe->mrt_map_cnt, pe->mrt_l2p);
     }
     pe_rebind_gfx_state(pe, st, 1, 1);
 }
@@ -945,38 +968,50 @@ void vk_pass_exec_set_pass_ext(vk_pass_exec_t *pe, const vk_cmd_set_pass_ext_t *
     pe->pend_pass_ext_valid = 1u;
 }
 
+void vk_pass_exec_set_parallel_stitch(vk_pass_exec_t *pe, uint32_t enc_opts) {
+    if (pe) pe->par_stitch_opts = enc_opts;
+}
+
 static int pe_try_flex_color_map(vk_pass_exec_t *pe, const vk_gfx_state_t *st,
                                  const uint32_t *nl, uint32_t n) {
     int has_flex = pe->in_pass
         ? (pe->active_pass_ext_valid && pe->active_pass_ext.support_color_attachment_map)
         : (pe->split_reopen_pending && pe->active_pass_final_ext_valid &&
            pe->active_pass_final_ext.support_color_attachment_map);
-    if (!has_flex || pe->dyn_phys_reordered ||
-        !pe->d.frame || !pe->d.frame->enc_set_color_attachment_map ||
+    int has_emit = ((pe->d.rg && pe->d.pass_fusion && pe->d.pass_fusion->emit_color_attachment_map) ||
+                    (pe->d.frame && pe->d.frame->enc_set_color_attachment_map));
+    if (!has_flex || pe->dyn_phys_reordered || !has_emit ||
         n == 0u || n > BS_CORE_MAX_COLOR_ATTS) return 0;
     uint8_t l2p[BS_CORE_MAX_COLOR_ATTS];
-    uint32_t seen = 0u;
+    for (uint32_t i = 0u; i < BS_CORE_MAX_COLOR_ATTS; i++) l2p[i] = BS_CORE_COLOR_MAP_UNUSED;
+    uint32_t seen = 0u, max_cnt = 0u, mapped_phys = 0u;
     for (uint32_t i = 0u; i < n; i++) {
-        if (pe->dyn_atts[i].vtex_slot == 0u || nl[i] >= n) return 0;
+        if (nl[i] == 0xFFFFFFFFu) continue;
+        if (pe->dyn_atts[i].vtex_slot == 0u || nl[i] >= BS_CORE_MAX_COLOR_ATTS) return 0;
         uint32_t bit = 1u << nl[i];
         if (seen & bit) return 0;
         seen |= bit;
         l2p[nl[i]] = (uint8_t)i;
+        mapped_phys++;
+        if (nl[i] + 1u > max_cnt) max_cnt = nl[i] + 1u;
     }
-    if (seen != ((1u << n) - 1u)) return 0;
-    int is_id = 1;
-    for (uint32_t i = 0u; i < n; i++) if (l2p[i] != (uint8_t)i) { is_id = 0; break; }
+    int is_id = (mapped_phys == n && max_cnt == n) ? 1 : 0;
+    for (uint32_t i = 0u; is_id && i < n; i++) {
+        if (l2p[i] != (uint8_t)i) is_id = 0;
+    }
     if (pe->in_pass) {
-        struct bs_core_cmd_enc *enc = pe_enc(pe);
-        if (!enc) return 0;
-        pe->d.frame->enc_set_color_attachment_map(enc, is_id ? 0u : n, is_id ? NULL : l2p);
+        if (!pe_enc(pe)) return 0;
+        pe_emit_color_map(pe, is_id ? 0u : max_cnt, is_id ? NULL : l2p);
     }
-    pe->dyn_flex_map_active    = is_id ? 0u : 1u;
-    for (uint32_t i = 0u; i < n; i++) pe->dyn_l2p[i] = l2p[i];
-    pe->pass_color_fmt         = pe->dyn_atts[l2p[0]].mtl_fmt;
-    pe->pass_extra_color_count = (n > 1u) ? (n - 1u) : 0u;
+    pe->dyn_flex_map_active = is_id ? 0u : 1u;
+    pe->dyn_map_cnt         = (uint8_t)max_cnt;
+    for (uint32_t i = 0u; i < BS_CORE_MAX_COLOR_ATTS; i++) pe->dyn_l2p[i] = l2p[i];
+    pe->pass_color_fmt = (max_cnt > 0u && l2p[0] < n) ? pe->dyn_atts[l2p[0]].mtl_fmt : 0xFFFFFFFFu;
+    pe->pass_extra_color_count = (max_cnt > 1u) ? (max_cnt - 1u) : 0u;
     bs_mem_zero(NULL, pe->pass_extra_color_fmts, sizeof(pe->pass_extra_color_fmts));
-    for (uint32_t loc = 1u; loc < n; loc++) pe->pass_extra_color_fmts[loc - 1u] = pe->dyn_atts[l2p[loc]].mtl_fmt;
+    for (uint32_t loc = 1u; loc < max_cnt; loc++) {
+        pe->pass_extra_color_fmts[loc - 1u] = (l2p[loc] < n) ? pe->dyn_atts[l2p[loc]].mtl_fmt : 0u;
+    }
     if (st->cur_pso_slot != 0u) pe->pass_pso_pending = 1u;
     return 1;
 }
@@ -1128,9 +1163,10 @@ static const vk_cmd_begin_pass_t *pe_resolve_begin_hdr(vk_pass_exec_t *pe, const
     const vk_cmd_begin_rendering_host_t *dr = (const vk_cmd_begin_rendering_host_t *)h;
     int is_sub = 0;
     if (h->size < (uint32_t)sizeof(*dr) ||
-        !p_vk_renderpass_begin_dyn_view(pe->d.rp, dr, ctx->view_offset, bp_synth,
-                                  &is_sub, &ctx->post_clr_mask,
-                                  ctx->post_clr_atts, &ctx->post_clr_cnt)) {
+        !p_vk_renderpass_begin_dyn_view_ex(pe->d.rp, dr, ctx->view_offset,
+                                           pe->par_stitch_opts != 0u ? 1 : 0, bp_synth,
+                                           &is_sub, &ctx->post_clr_mask,
+                                           ctx->post_clr_atts, &ctx->post_clr_cnt)) {
         return NULL;
     }
     pe->dyn_extra_res_cnt = 0u;
@@ -1498,7 +1534,9 @@ static void pe_apply_hazards_and_open(vk_pass_exec_t *pe,
                                      &psr->pass_read_tex, &bp->load_action);
     uint8_t want_occ = (uint8_t)p_vk_kit_sync_occ_prepare_pass_ext(pe->d.sync, psr->pass_uses_occ_query, psr->pass_occ_vis_buf, NULL, NULL);
     vk_pass_coalesce_open_chk_t ochk = {
-        .c = c, .bp = bp, .psr = psr,
+        .c = c, .bp = bp, .ext = pe->pend_pass_ext_valid ? &pe->pend_pass_ext : NULL, .psr = psr,
+        .color_fmt = pe->pass_color_fmt, .sample_count = pe->pass_sample_count,
+        .extra_fmts = pe->pass_extra_color_fmts,
         .dyn_extra_res_cnt = pe->dyn_extra_res_cnt,
         .depth_is_clr = depth_is_clr,
         .pass_samples_tex_hazard = pass_samples_tex_hazard,
@@ -1519,7 +1557,9 @@ static void pe_apply_hazards_and_open(vk_pass_exec_t *pe,
     }
 
     vk_pass_coalesce_open_rec_t orec = {
-        .c = c, .bp = bp, .psr = psr,
+        .c = c, .bp = bp, .ext = pe->active_pass_ext_valid ? &pe->active_pass_ext : NULL, .psr = psr,
+        .color_fmt = pe->pass_color_fmt, .sample_count = pe->pass_sample_count,
+        .extra_fmts = pe->pass_extra_color_fmts,
         .extra_vtex_slots = ctx->extra_vtex_slots,
         .uses_occ = want_occ,
     };
@@ -1549,9 +1589,23 @@ static int pe_try_skip_pass_opts(vk_pass_exec_t *pe, vk_gfx_state_t *st,
     return 0;
 }
 
+static int pe_bp_has_color_resolve(const bs_core_pass_desc_t *bp) {
+    if (!bp) return 0;
+    if (bp->resolve_tex_slot != 0u) return 1;
+    for (uint32_t ei = 0u; ei < bp->extra_color_count && ei < BS_CORE_MAX_COLOR_ATTS - 1u; ei++) {
+        if (bp->extra_colors[ei].resolve_tex_slot != 0u) return 1;
+    }
+    return 0;
+}
+
 static void pe_maybe_enable_flex_color_map(vk_pass_exec_t *pe, const pe_begin_ctx_t *ctx,
                                            const bs_core_pass_desc_t *bp) {
-    if (!pe->dyn_ren_active || !ctx->psr.pass_has_set_locs ||
+    int want_dyn = (pe->dyn_ren_active && ctx->psr.pass_has_set_locs) ? 1 : 0;
+    int want_mrt = (!pe->d.strict_sync && pe->d.tbdr_opt && ctx->view_mask == 0u &&
+                    bp->extra_color_count > 0u && bp->color_tex_slot != 0xFFFFFFFFu &&
+                    !vk_pass_coalesce_has_stage(pe->coal) && !pe_bp_has_color_resolve(bp) &&
+                    pe->dyn_extra_res_cnt == 0u && !ctx->psr.pass_has_sample_locs) ? 1 : 0;
+    if ((!want_dyn && !want_mrt) ||
         (bp->color_tex_slot == 0xFFFFFFFFu && !pe_has_any_extra_color(ctx->c))) return;
     bs_pass_sig_t sig;
     bs_mem_zero(NULL, &sig, sizeof(sig));
@@ -1574,6 +1628,12 @@ void vk_pass_exec_begin_pass_view(vk_pass_exec_t *pe, vk_gfx_state_t *st,
                                   const uint8_t *base, uint32_t off, uint32_t byte_len,
                                   uint32_t *io_off, const vk_cmd_hdr_t **io_hdr) {
     if (!pe || !st || !h || !base || !io_off || !io_hdr) return;
+    if (h->op == VK_CMD_NEXT_SUBPASS_HOST && view_mask == 0u &&
+        (pe->in_pass || pe->split_reopen_pending) &&
+        p_vk_renderpass_try_fused_next_subpass(pe->d.rp)) {
+        pe->pass_bound_pipe = 0u;
+        return;
+    }
     p_vk_descriptors_flush_bindless(pe->d.desc);
     vk_cmd_begin_pass_t bp_synth, bp_fuse_redir;
     pe_begin_ctx_t ctx;
@@ -1590,6 +1650,12 @@ void vk_pass_exec_begin_pass_view(vk_pass_exec_t *pe, vk_gfx_state_t *st,
     }
     ctx.c = pe_resolve_begin_hdr(pe, h, &bp_synth, &ctx);
     if (!ctx.c) return;
+    uint32_t fused_vtex[BS_CORE_MAX_COLOR_ATTS];
+    uint32_t fused_cnt = (h->op == VK_CMD_BEGIN_RP_HOST && view_mask == 0u)
+                             ? p_vk_renderpass_get_active_fused_inputs(pe->d.rp, fused_vtex) : 0u;
+    int is_fused_rp = (h->op == VK_CMD_BEGIN_RP_HOST && view_mask == 0u &&
+                       p_vk_renderpass_is_active_fused(pe->d.rp)) ? 1 : 0;
+    vk_pass_hazards_set_fused_inputs(pe->d.hazards, fused_vtex, fused_cnt);
     if (p_vk_images_has_ycbcr_views(pe->d.tex) && pe->d.sync_ycbcr) pe->d.sync_ycbcr(pe->d.cb_ctx);
     uint32_t dw = 800u, dh = 600u;
     pe_display_dim(pe, &dw, &dh);
@@ -1601,17 +1667,28 @@ void vk_pass_exec_begin_pass_view(vk_pass_exec_t *pe, vk_gfx_state_t *st,
     ctx.d_rg      = ctx.c->depth_slot ? pe_tex_rg_slot(pe, ctx.c->depth_slot, ctx.c->depth_gen, &ctx.d_rg_gen) : 0u;
     vk_pass_opt_ctx_t octx;
     pe_fill_opt_ctx(pe, &ctx, &octx);
-    if (view_mask == 0u && pe_try_skip_pass_opts(pe, st, &ctx, &octx, &bp_fuse_redir, io_off, io_hdr)) return;
+    int is_par_stitch = (pe->par_stitch_opts != 0u && h->op == VK_CMD_BEGIN_RENDERING_HOST &&
+                         view_mask == 0u) ? 1 : 0;
+    if (!is_par_stitch && !is_fused_rp && view_mask == 0u && pe_try_skip_pass_opts(pe, st, &ctx, &octx, &bp_fuse_redir, io_off, io_hdr)) return;
     vk_pass_opt_flush_unattached_clears(pe->opt, &octx);
     if (p_vk_descriptors_ovf_needs_flush(pe->d.desc)) p_vk_descriptors_flush_ovf(pe->d.desc);
     pe->passes_begun++;
-    if (view_mask == 0u && !ctx.psr.pass_has_set_locs && !ctx.psr.pass_has_sample_locs && !pe->dyn_locs_remapped) {
+    if (!is_par_stitch && !is_fused_rp && view_mask == 0u && !ctx.psr.pass_has_set_locs && !ctx.psr.pass_has_sample_locs && !pe->dyn_locs_remapped) {
         vk_pass_coalesce_mrt_query_t mq = {
             .c = ctx.c, .base = ctx.base, .after_off = ctx.off + ctx.hdr_size, .byte_len = ctx.byte_len,
             .vw = ctx.vw, .vh = ctx.vh, .post_clr_mask = ctx.post_clr_mask, .psr = &ctx.psr,
         };
-        if (vk_pass_coalesce_try_mrt_subset(pe->coal, &mq)) {
-            pe->in_pass = 1u; pe->pass_bound_pipe = 0u;
+        vk_pass_coalesce_mrt_out_t mout;
+        if (vk_pass_coalesce_try_mrt_subset(pe->coal, &mq, &mout)) {
+            pe->in_pass = 1u; pe->active_pass_valid = 1u; pe->pass_bound_pipe = 0u;
+            pe->pass_color_fmt         = mout.color_fmt;
+            pe->pass_sample_count      = mout.sample_count;
+            pe->pass_extra_color_count = mout.extra_cnt;
+            bs_mem_copy(NULL, pe->pass_extra_color_fmts, sizeof(pe->pass_extra_color_fmts),
+                        mout.extra_fmts, sizeof(pe->pass_extra_color_fmts));
+            pe->mrt_flex_map_active    = mout.flex_map_active;
+            pe->mrt_map_cnt            = mout.map_count;
+            bs_mem_copy(NULL, pe->mrt_l2p, sizeof(pe->mrt_l2p), mout.l2p, sizeof(pe->mrt_l2p));
             pe->pass_standin_allowed = (vk_pass_coalesce_mrt_sup_standin_allowed(pe->coal) &&
                                         !ctx.psr.pass_has_side_effects && !ctx.psr.pass_uses_occ_query) ? 1u : 0u;
             pe->pass_depth_fmt = pe_depth_slot_fmt(pe, ctx.c->depth_slot, ctx.c->depth_slot, ctx.c->stencil_pack);
@@ -1619,6 +1696,7 @@ void vk_pass_exec_begin_pass_view(vk_pass_exec_t *pe, vk_gfx_state_t *st,
             return;
         }
     }
+    pe->mrt_flex_map_active = 0u; pe->mrt_map_cnt = 0u;
     vk_pass_exec_quiesce(pe, VK_PASS_QUIESCE_MRT);
     pe->in_pass = 1u; pe->pass_bound_pipe = 0u; pe->active_view_mask = view_mask;
     st->vb_strides_dirty = (st->cur_vb_dyn_stride || st->cur_robust_vtx) ? 1u : 0u;
@@ -1639,21 +1717,31 @@ void vk_pass_exec_begin_pass_view(vk_pass_exec_t *pe, vk_gfx_state_t *st,
                               (ctx.psr.pass_has_clear_att &&
                                p_vk_kit_sync_occ_prepare_pass_ext(pe->d.sync, ctx.psr.pass_uses_occ_query, ctx.psr.pass_occ_vis_buf, NULL, NULL))),
     };
-    vk_pass_coalesce_optimize_tbdr(pe->coal, &tctx);
+    if (!is_par_stitch) {
+        vk_pass_coalesce_optimize_tbdr(pe->coal, &tctx);
+    }
     vk_pass_coalesce_stage_3d_begin(pe->coal, ctx.c, &bp, ctx.extra_vtex_slots);
     vk_pass_coalesce_standin_ctx_t sctx = {
         ctx.c, &bp, &ctx.psr, ctx.extra_vtex_slots, clr_mask, octx.flip_seq, pe->pass_is_attachmentless
     };
     pe->pass_standin_allowed = vk_pass_coalesce_eval_standin_safe(pe->coal, &sctx);
     if (clr_mask != 0u) pe_mark_cleared_atts(pe, &ctx, bp.extra_color_count, clr_mask);
-    pe_maybe_enable_flex_color_map(pe, &ctx, &bp);
+    if (!is_par_stitch) {
+        pe_maybe_enable_flex_color_map(pe, &ctx, &bp);
+    } else {
+        pe_ensure_pend_ext(pe);
+        pe->pend_pass_ext.render_encoder_options = pe->par_stitch_opts;
+    }
     pe_apply_hazards_and_open(pe, h, &ctx, &bp);
-    if (view_mask == 0u && !vk_pass_coalesce_has_stage(pe->coal) &&
+    if (!is_par_stitch && !is_fused_rp && view_mask == 0u && !vk_pass_coalesce_has_stage(pe->coal) &&
         !ctx.psr.pass_has_set_locs && !ctx.psr.pass_has_sample_locs) {
         vk_pass_coalesce_mrt_rec_t mrec = {
-            .c = ctx.c, .bp = &bp, .vw = ctx.vw, .vh = ctx.vh, .pass_sample_count = pe->pass_sample_count,
+            .c = ctx.c, .bp = &bp, .ext = pe->active_pass_ext_valid ? &pe->active_pass_ext : NULL,
+            .vw = ctx.vw, .vh = ctx.vh, .color_fmt = pe->pass_color_fmt,
+            .pass_sample_count = pe->pass_sample_count,
             .dyn_extra_res_cnt = pe->dyn_extra_res_cnt, .standin_allowed = pe->pass_standin_allowed,
             .extra_vtex_slots = ctx.extra_vtex_slots, .extra_log_slots = ctx.extra_log_slots,
+            .extra_fmts = pe->pass_extra_color_fmts,
         };
         vk_pass_coalesce_record_mrt_sup(pe->coal, &mrec);
     }
@@ -1666,15 +1754,6 @@ void vk_pass_exec_begin_pass(vk_pass_exec_t *pe, vk_gfx_state_t *st,
                              uint32_t off, uint32_t byte_len,
                              uint32_t *io_off, const vk_cmd_hdr_t **io_hdr) {
     vk_pass_exec_begin_pass_view(pe, st, h, 0u, 0u, 1, base, off, byte_len, io_off, io_hdr);
-}
-
-static int pe_bp_has_color_resolve(const bs_core_pass_desc_t *bp) {
-    if (!bp) return 0;
-    if (bp->resolve_tex_slot != 0u) return 1;
-    for (uint32_t ei = 0u; ei < bp->extra_color_count && ei < BS_CORE_MAX_COLOR_ATTS - 1u; ei++) {
-        if (bp->extra_colors[ei].resolve_tex_slot != 0u) return 1;
-    }
-    return 0;
 }
 
 static void pe_end_pass_common(vk_pass_exec_t *pe, int has_extra_resolves) {
@@ -1709,7 +1788,8 @@ static void pe_end_pass_common(vk_pass_exec_t *pe, int has_extra_resolves) {
                       vk_pass_coalesce_has_stage(pe->coal) || vk_diag_capture_is_pass_probing(pe->d.diag) ||
                       (pe->active_pass_valid && pe_bp_has_color_resolve(&pe->active_pass_bp)) ||
                       (pe->active_pass_ext_valid && (pe->active_pass_ext.depth_resolve_tex_slot != 0u ||
-                                                     pe->active_pass_ext.visibility_buf_slot != 0u));
+                                                     pe->active_pass_ext.visibility_buf_slot != 0u ||
+                                                     pe->active_pass_ext.render_encoder_options != 0u));
     vk_pass_coalesce_on_end_pass(pe->coal, was_in_pass, force_close);
     pe->pass_bound_pipe        = 0u;
     p_vk_descriptors_pass_cache_end(pe->d.desc);
@@ -1734,6 +1814,9 @@ static void pe_flush_extra_resolves(vk_pass_exec_t *pe) {
                 .is_ds_compat = (pe->dyn_extra_res[ri].is_int == 2u) ? 1u : 0u,
             };
             pe->d.resolve_int_msaa(pe->d.cb_ctx, &rd);
+        }
+        if (pe->dyn_extra_res[ri].is_int == 2u) {
+            p_vk_images_release_transient_slot(pe->d.tex, pe->dyn_extra_res[ri].src_slot, pe_frame_n(pe));
         }
     }
     pe->d.frame->emit_stage_barrier(pe->d.rg, enc, BS_CORE_STAGE_FRAGMENT_BIT,
@@ -1761,7 +1844,7 @@ static void pe_split_pass_with_barrier(vk_pass_exec_t *pe, uint32_t dst_core) {
     }
     pe->split_reopen_pending = 1u;
 }
-void vk_pass_exec_end_rp_host(vk_pass_exec_t *pe) { if (!pe) return; vk_pass_exec_end_pass(pe); p_vk_renderpass_end_rp(pe->d.rp); }
+void vk_pass_exec_end_rp_host(vk_pass_exec_t *pe) { if (!pe) return; vk_pass_exec_end_pass(pe); p_vk_renderpass_end_rp(pe->d.rp); vk_pass_hazards_set_fused_inputs(pe->d.hazards, NULL, 0u); }
 void vk_pass_exec_split_for_compute(vk_pass_exec_t *pe) { if (pe && pe->in_pass) pe_split_pass_with_barrier(pe, BS_CORE_STAGE_DISPATCH_BIT); }
 
 uint64_t vk_pass_exec_on_barrier(vk_pass_exec_t *pe, vk_gfx_state_t *st,

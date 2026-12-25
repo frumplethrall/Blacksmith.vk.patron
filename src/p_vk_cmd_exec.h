@@ -95,6 +95,7 @@ void     vk_cmd_exec_run(vk_cmd_exec_t *ce, const uint8_t *base, uint32_t byte_l
 void     vk_cmd_exec_reset_cmdbuf_state(vk_cmd_exec_t *ce);
 void     vk_cmd_exec_reset_handoff_state(vk_cmd_exec_t *ce);
 void     vk_cmd_exec_quiesce(vk_cmd_exec_t *ce);
+void     vk_cmd_exec_set_parallel_stitch(vk_cmd_exec_t *ce, uint32_t enc_opts);
 void     vk_cmd_exec_on_end_frame(vk_cmd_exec_t *ce);
 void     vk_cmd_exec_mark_comp_dirty(vk_cmd_exec_t *ce);
 void     vk_cmd_exec_restore_push_const(vk_cmd_exec_t *ce);

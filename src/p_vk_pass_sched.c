@@ -32,6 +32,8 @@ struct p_vk_pass_sched {
     bs_mem_t               *mem;
     uint8_t                *dag_scratch;
     uint32_t                dag_scratch_cap;
+    uint8_t                *hsr_scratch;
+    uint32_t                hsr_scratch_cap;
     p_vk_pass_sched_stats_t stats;
 };
 
@@ -70,6 +72,7 @@ p_vk_pass_sched_t *p_vk_pass_sched_create(const p_vk_pass_sched_deps_t *deps) {
 void p_vk_pass_sched_destroy(p_vk_pass_sched_t *an) {
     if (!an) return;
     bs_mem_host_free(NULL, an->dag_scratch);
+    bs_mem_host_free(NULL, an->hsr_scratch);
     bs_mem_host_free(NULL, an);
 }
 
@@ -1159,40 +1162,297 @@ static const uint8_t *an_dag_schedule(p_vk_pass_sched_t *an, const uint8_t *base
     return an->dag_scratch;
 }
 
+#define VK_HSR_MAX_DRAWS 256u
+
+typedef struct an_hsr_pkt {
+    uint32_t off;
+    uint16_t size;
+    uint16_t pad_;
+} an_hsr_pkt_t;
+
+typedef struct an_hsr_state {
+    an_hsr_pkt_t pipe;
+    an_hsr_pkt_t ds[8];
+    an_hsr_pkt_t vb[8];
+    an_hsr_pkt_t ib;
+    an_hsr_pkt_t vp;
+    an_hsr_pkt_t sc;
+    an_hsr_pkt_t push;
+} an_hsr_state_t;
+
+typedef struct an_hsr_item {
+    uint32_t       setup_start;
+    uint32_t       draw_off;
+    uint32_t       draw_end;
+    uint16_t       draw_size;
+    uint16_t       pad_;
+    an_hsr_state_t state;
+} an_hsr_item_t;
+
+static int an_hsr_ensure_scratch(p_vk_pass_sched_t *an, uint32_t need) {
+    if (need <= an->hsr_scratch_cap) return 1;
+    uint8_t *nb = (uint8_t *)bs_mem_host_realloc(an->mem, an->hsr_scratch, need, 16u);
+    if (!nb) return 0;
+    an->hsr_scratch     = nb;
+    an->hsr_scratch_cap = need;
+    return 1;
+}
+
+static int an_hsr_append(p_vk_pass_sched_t *an, const uint8_t *src, uint32_t len, uint32_t *io_len) {
+    if (len == 0u) return 1;
+    if (!an_hsr_ensure_scratch(an, *io_len + len)) return 0;
+    bs_mem_copy(an->mem, an->hsr_scratch + *io_len, an->hsr_scratch_cap - *io_len, src, len);
+    *io_len += len;
+    return 1;
+}
+
+static int an_hsr_emit_pkt_if_diff(p_vk_pass_sched_t *an, const uint8_t *base,
+                                   const an_hsr_pkt_t *cur, const an_hsr_pkt_t *want, uint32_t *io_len) {
+    if (want->size == 0u || (cur->off == want->off && cur->size == want->size)) return 1;
+    return an_hsr_append(an, base + want->off, want->size, io_len);
+}
+
+static int an_hsr_emit_state_diff(p_vk_pass_sched_t *an, const uint8_t *base,
+                                  const an_hsr_state_t *cur, const an_hsr_state_t *want, uint32_t *io_len) {
+    if (!an_hsr_emit_pkt_if_diff(an, base, &cur->pipe, &want->pipe, io_len)) return 0;
+    for (uint32_t i = 0u; i < 8u; i++) {
+        if (!an_hsr_emit_pkt_if_diff(an, base, &cur->ds[i], &want->ds[i], io_len)) return 0;
+        if (!an_hsr_emit_pkt_if_diff(an, base, &cur->vb[i], &want->vb[i], io_len)) return 0;
+    }
+    if (!an_hsr_emit_pkt_if_diff(an, base, &cur->ib,   &want->ib,   io_len)) return 0;
+    if (!an_hsr_emit_pkt_if_diff(an, base, &cur->vp,   &want->vp,   io_len)) return 0;
+    if (!an_hsr_emit_pkt_if_diff(an, base, &cur->sc,   &want->sc,   io_len)) return 0;
+    if (!an_hsr_emit_pkt_if_diff(an, base, &cur->push, &want->push, io_len)) return 0;
+    return 1;
+}
+
+static void an_hsr_fill_draw_desc(const vk_gpso_info_t *hg, int has_hg, int pass_has_depth,
+                                  int pinned, uint8_t *io_epoch_dir, bs_anvil_hsr_draw_t *out) {
+    bs_mem_zero(NULL, out, sizeof(*out));
+    out->lane_override = BS_PSO_TBDR_LANE_SPECIAL;
+    if (!has_hg || pinned) {
+        out->flags = BS_ANVIL_HSR_DRAW_PINNED;
+        *io_epoch_dir = 0u;
+        return;
+    }
+    const uint64_t kDynBreak = VK_WIRE_DYN_DEPTH_TEST_ENABLE | VK_WIRE_DYN_DEPTH_WRITE_ENABLE |
+                               VK_WIRE_DYN_DEPTH_COMPARE_OP | VK_WIRE_DYN_STENCIL_TEST_ENABLE |
+                               VK_WIRE_DYN_STENCIL_OP | VK_WIRE_DYN_RASTER_DISCARD |
+                               VK_WIRE_DYN_DEPTH_BIAS_ENABLE;
+    if (hg->raster_discard || hg->is_tess || hg->is_mesh || (hg->dyn_state_mask & kDynBreak) != 0ull) {
+        out->flags = BS_ANVIL_HSR_DRAW_PINNED;
+        *io_epoch_dir = 0u;
+        return;
+    }
+    out->lane_override = !hg->opaque_all_atts ? BS_PSO_TBDR_LANE_BLENDED
+                       : hg->fs_has_discard   ? BS_PSO_TBDR_LANE_DISCARD
+                                              : BS_PSO_TBDR_LANE_OPAQUE;
+    uint32_t f = 0u;
+    uint8_t dir = 0u;
+    if (pass_has_depth && hg->depth_test && hg->depth_write) {
+        if (hg->depth_op == 1u || hg->depth_op == 3u) dir = 1u;      /* LESS / LEQUAL */
+        else if (hg->depth_op == 4u || hg->depth_op == 6u) dir = 2u; /* GREATER / GEQUAL */
+    }
+    if (dir != 0u) {
+        if (*io_epoch_dir != 0u && *io_epoch_dir != dir) f |= BS_ANVIL_HSR_DRAW_PINNED;
+        else { f |= BS_ANVIL_HSR_DRAW_DEPTH_ORDERED; *io_epoch_dir = dir; }
+    } else {
+        *io_epoch_dir = 0u;
+    }
+    if (hg->has_side_effects) f |= BS_ANVIL_HSR_DRAW_SIDE_EFFECT;
+    if (hg->has_stencil)      f |= BS_ANVIL_HSR_DRAW_STENCIL_WR;
+    if (hg->depth_bias_en)    f |= BS_ANVIL_HSR_DRAW_DEPTH_BIAS;
+    if (out->lane_override != BS_PSO_TBDR_LANE_OPAQUE && out->lane_override != BS_PSO_TBDR_LANE_DISCARD) {
+        *io_epoch_dir = 0u;
+    }
+    out->flags = f;
+}
+
+static int an_hsr_track_state_cmd(const p_vk_pass_sched_t *an, const vk_cmd_hdr_t *ch, uint32_t off,
+                                  an_hsr_state_t *st, vk_gpso_info_t *hg, int *has_hg) {
+    an_hsr_pkt_t p = { off, ch->size, 0u };
+    if (ch->op == VK_CMD_NOP) return 1;
+    if (ch->op == VK_CMD_BIND_PIPE && ch->size >= sizeof(vk_cmd_bind_pipe_t)) {
+        const vk_cmd_bind_pipe_t *pc = (const vk_cmd_bind_pipe_t *)ch;
+        if (pc->is_compute) return 0;
+        st->pipe = p;
+        *has_hg  = p_vk_gfx_pipes_get_gpso_info(an->deps.pso, pc->pso_slot, hg);
+        return 1;
+    }
+    if (ch->op == VK_CMD_BIND_DS_HOST && ch->size >= sizeof(vk_cmd_bind_ds_host_t)) {
+        const vk_cmd_bind_ds_host_t *dh = (const vk_cmd_bind_ds_host_t *)ch;
+        if (((dh->flags >> 8) & 0xFu) != 0u || (dh->flags & (1u << 13)) != 0u || dh->set_idx >= 8u) return 0;
+        st->ds[dh->set_idx] = p;
+        return 1;
+    }
+    if (ch->op == VK_CMD_BIND_VB && ch->size >= sizeof(vk_cmd_bind_vb_t)) {
+        const vk_cmd_bind_vb_t *vb = (const vk_cmd_bind_vb_t *)ch;
+        if (vb->binding >= 8u) return 0;
+        st->vb[vb->binding] = p;
+        return 1;
+    }
+    if (ch->op == VK_CMD_BIND_IB)       { st->ib = p; return 1; }
+    if (ch->op == VK_CMD_SET_VIEWPORT)  { st->vp = p; return 1; }
+    if (ch->op == VK_CMD_SET_SCISSOR)   { st->sc = p; return 1; }
+    if (ch->op == VK_CMD_PUSH_CONST && ch->size >= sizeof(vk_cmd_push_const_t)) {
+        if (((const vk_cmd_push_const_t *)ch)->offset != 0u) return 0;
+        st->push = p;
+        return 1;
+    }
+    return 0;
+}
+
+static int an_hsr_rewrite_pass(p_vk_pass_sched_t *an, const uint8_t *base, uint32_t byte_len,
+                               uint32_t pass_off, uint32_t *out_next_off,
+                               uint32_t *io_copied, uint32_t *io_dst_len, uint32_t *io_hoisted) {
+    const vk_cmd_hdr_t *bh = vk_cmd_stream_peek_at(base, pass_off, byte_len);
+    if (!bh) return 0;
+    vk_cmd_begin_pass_t bp_tmp;
+    int pass_has_depth = (p_vk_renderpass_resolve_hdr(an->deps.rp, bh, &bp_tmp) && bp_tmp.depth_slot != 0u) ? 1 : 0;
+
+    an_hsr_item_t items[VK_HSR_MAX_DRAWS];
+    bs_anvil_hsr_draw_t hdraws[VK_HSR_MAX_DRAWS];
+    uint32_t order[VK_HSR_MAX_DRAWS];
+    an_hsr_state_t cur_st;
+    vk_gpso_info_t cur_hg;
+    bs_mem_zero(NULL, &cur_st, sizeof(cur_st));
+    bs_mem_zero(NULL, &cur_hg, sizeof(cur_hg));
+    int has_hg = 0, pin_next = 0;
+    uint8_t epoch_dir = 0u;
+    uint32_t n_draws = 0u, cur = pass_off + bh->size, setup_start = cur, end_off = cur;
+    const vk_cmd_hdr_t *ch;
+    while ((ch = vk_cmd_stream_peek_at(base, cur, byte_len)) != NULL) {
+        if (ch->op == VK_CMD_END_PASS || ch->op == VK_CMD_END_RP_HOST) { end_off = cur + ch->size; break; }
+        if (ch->op == VK_CMD_NEXT_SUBPASS_HOST || ch->op == VK_CMD_EXEC_SECONDARY) { end_off = cur; break; }
+        if (ch->op == VK_CMD_DRAW || ch->op == VK_CMD_DRAW_INDEXED) {
+            if (n_draws >= VK_HSR_MAX_DRAWS) { end_off = cur; break; }
+            items[n_draws].setup_start = setup_start;
+            items[n_draws].draw_off    = cur;
+            items[n_draws].draw_size   = ch->size;
+            items[n_draws].draw_end    = cur + ch->size;
+            items[n_draws].state       = cur_st;
+            an_hsr_fill_draw_desc(&cur_hg, has_hg, pass_has_depth, pin_next, &epoch_dir, &hdraws[n_draws]);
+            n_draws++;
+            pin_next    = 0;
+            setup_start = cur + ch->size;
+        } else if (!an_hsr_track_state_cmd(an, ch, cur, &cur_st, &cur_hg, &has_hg)) {
+            pin_next  = 1;
+            epoch_dir = 0u;
+        }
+        cur += ch->size;
+        end_off = cur;
+    }
+    *out_next_off = end_off;
+    if (n_draws < 2u || !an->deps.hsr_def || !an->deps.hsr_def->plan_hsr_order) return 0;
+
+    bs_anvil_hsr_plan_t hplan;
+    if (an->deps.hsr_def->plan_hsr_order(an->deps.rg, hdraws, n_draws, order, &hplan) != BS_ANVIL_OK ||
+        !hplan.reordered) return 0;
+
+    if (!an_hsr_append(an, base + *io_copied, (pass_off + bh->size) - *io_copied, io_dst_len)) return -1;
+    uint32_t i = 0u;
+    while (i < n_draws) {
+        if (order[i] == i) {
+            if (!an_hsr_append(an, base + items[i].setup_start,
+                               items[i].draw_end - items[i].setup_start, io_dst_len)) return -1;
+            i++;
+            continue;
+        }
+        uint32_t e0 = i, max_idx = order[i];
+        while (i < n_draws && (order[i] != i || i <= max_idx)) {
+            if (order[i] > max_idx) max_idx = order[i];
+            i++;
+        }
+        uint32_t e1 = i;
+        an_hsr_state_t emitted;
+        if (e0 > 0u) emitted = items[e0 - 1u].state;
+        else bs_mem_zero(NULL, &emitted, sizeof(emitted));
+        for (uint32_t k = e0; k < e1; k++) {
+            uint32_t d = order[k];
+            if (!an_hsr_emit_state_diff(an, base, &emitted, &items[d].state, io_dst_len)) return -1;
+            if (!an_hsr_append(an, base + items[d].draw_off, items[d].draw_size, io_dst_len)) return -1;
+            emitted = items[d].state;
+        }
+        if (!an_hsr_emit_state_diff(an, base, &emitted, &items[e1 - 1u].state, io_dst_len)) return -1;
+    }
+    uint32_t tail_start = items[n_draws - 1u].draw_end;
+    if (end_off > tail_start && !an_hsr_append(an, base + tail_start, end_off - tail_start, io_dst_len)) return -1;
+    *io_copied  = end_off;
+    *io_hoisted += hplan.opaque_hoisted;
+    return 1;
+}
+
+static const uint8_t *an_hsr_schedule(p_vk_pass_sched_t *an, const uint8_t *base,
+                                      uint32_t byte_len, uint32_t *out_len) {
+    if (!an || !base || byte_len < 64u || !out_len || !an->deps.hsr_def) return NULL;
+    uint32_t off = 0u, copied = 0u, dst_len = 0u, hoisted = 0u;
+    int any = 0;
+    const vk_cmd_hdr_t *h;
+    while ((h = vk_cmd_stream_peek_at(base, off, byte_len)) != NULL) {
+        if (h->op == VK_CMD_BEGIN_PASS || h->op == VK_CMD_BEGIN_RP_HOST || h->op == VK_CMD_BEGIN_RENDERING_HOST) {
+            uint32_t next_off = off + h->size;
+            int rc = an_hsr_rewrite_pass(an, base, byte_len, off, &next_off, &copied, &dst_len, &hoisted);
+            if (rc < 0) return NULL;
+            if (rc > 0) any = 1;
+            off = next_off;
+            continue;
+        }
+        off += h->size;
+    }
+    if (!any) return NULL;
+    if (copied < byte_len && !an_hsr_append(an, base + copied, byte_len - copied, &dst_len)) return NULL;
+    an->stats.hsr_reordered++;
+    an->stats.hsr_opaque_hoisted += hoisted;
+    bs_nibbler_add_counter(an->deps.nibbler, "subsys.vk", "hsr_reord", 1ull);
+    if (hoisted > 0u) bs_nibbler_add_counter(an->deps.nibbler, "subsys.vk", "hsr_hoist", (uint64_t)hoisted);
+    *out_len = dst_len;
+    return an->hsr_scratch;
+}
+
 int p_vk_pass_sched_schedule_prefix(p_vk_pass_sched_t *an, const uint8_t *base,
                                     uint32_t dag_prefix, uint32_t byte_len,
                                     const uint8_t **out_base, uint32_t *out_len) {
     if (!an || !base || !out_base || !out_len) return 0;
     an->stats.dag_calls++;
-    if (dag_prefix < 128u || dag_prefix > byte_len) {
+    if (dag_prefix < 64u || dag_prefix > byte_len) {
         an->stats.dag_bail_short++;
         return 0;
     }
     uint32_t dag_len = 0u;
-    const uint8_t *dag_buf = an_dag_schedule(an, base, dag_prefix, &dag_len);
-    if (!dag_buf) {
+    const uint8_t *dag_buf = (dag_prefix >= 128u) ? an_dag_schedule(an, base, dag_prefix, &dag_len) : NULL;
+    if (dag_buf && dag_len < dag_prefix) {
+        an->stats.dag_bail_len_mismatch++;
+        dag_buf = NULL;
+    }
+    const uint8_t *cur_buf = dag_buf ? dag_buf : base;
+    uint32_t       cur_len = dag_buf ? dag_len : dag_prefix;
+    uint32_t       hsr_len = 0u;
+    const uint8_t *hsr_buf = an_hsr_schedule(an, cur_buf, cur_len, &hsr_len);
+    if (!dag_buf && !hsr_buf) {
         an->stats.dag_bail_no_gain++;
         bs_nibbler_add_counter(an->deps.nibbler, "subsys.vk", "dag_nogain", 1ull);
         return 0;
     }
-    if (dag_len < dag_prefix) {
-        an->stats.dag_bail_len_mismatch++;
-        return 0;
-    }
-    if (dag_prefix < byte_len) {
-        uint32_t tail = byte_len - dag_prefix;
-        if (!an_ensure_scratch(an, dag_len + tail)) return 0;
-        bs_mem_copy(an->mem, an->dag_scratch + dag_len, an->dag_scratch_cap - dag_len, base + dag_prefix, tail);
-        *out_base = an->dag_scratch;
-        *out_len  = dag_len + tail;
+    if (dag_buf) {
         an->stats.dag_reordered++;
         bs_nibbler_add_counter(an->deps.nibbler, "subsys.vk", "dag_reord", 1ull);
-        return 1;
     }
-    *out_base = dag_buf;
-    *out_len  = dag_len;
-    an->stats.dag_reordered++;
-    bs_nibbler_add_counter(an->deps.nibbler, "subsys.vk", "dag_reord", 1ull);
+    const uint8_t *fin_buf = hsr_buf ? hsr_buf : dag_buf;
+    uint32_t       fin_len = hsr_buf ? hsr_len : dag_len;
+    if (dag_prefix < byte_len) {
+        uint32_t tail = byte_len - dag_prefix;
+        if (hsr_buf) {
+            if (!an_hsr_append(an, base + dag_prefix, tail, &fin_len)) return 0;
+            fin_buf = an->hsr_scratch;
+        } else {
+            if (!an_ensure_scratch(an, fin_len + tail)) return 0;
+            bs_mem_copy(an->mem, an->dag_scratch + fin_len, an->dag_scratch_cap - fin_len, base + dag_prefix, tail);
+            fin_len += tail;
+            fin_buf  = an->dag_scratch;
+        }
+    }
+    *out_base = fin_buf;
+    *out_len  = fin_len;
     return 1;
 }
 
