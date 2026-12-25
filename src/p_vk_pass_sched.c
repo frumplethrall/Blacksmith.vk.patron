@@ -492,7 +492,7 @@ static int an_dag_parse_pass_cmd(const p_vk_pass_sched_t *an, const vk_cmd_hdr_t
                     st->last_dyn0     = st->last_has_dyn0 ? doffs[0] : 0u;
                 }
                 an_dag_ds_ctx_t dc_ctx = { an, out_p };
-                if (p_vk_descriptors_ds_for_each_binding(an->deps.desc, did, an_dag_parse_ds_cb, &dc_ctx)) return 0;
+                if (p_vk_descriptors_ds_for_each_tex_binding(an->deps.desc, did, an_dag_parse_ds_cb, &dc_ctx)) return 0;
             }
             return 1;
         }
@@ -777,8 +777,10 @@ static int an_dead_copy_scan_pass(const p_vk_pass_sched_t *an, const vk_dead_cop
         switch (ch->op) {
             case VK_CMD_BIND_PIPE: {
                 const vk_cmd_bind_pipe_t *pc = (const vk_cmd_bind_pipe_t *)ch;
+                if (pc->is_compute) return 0;
+                if (pc->pso_slot == ps->vgpso) break;
                 vk_gpso_scan_info_t hg;
-                if (pc->is_compute || !p_vk_gfx_pipes_get_scan_info(an->deps.pso, pc->pso_slot, &hg)) return 0;
+                if (!p_vk_gfx_pipes_get_scan_info(an->deps.pso, pc->pso_slot, &hg)) return 0;
                 if (hg.has_side_effects || hg.is_tess || hg.is_mesh || hg.raster_discard ||
                     hg.vp_count > 1u || hg.sc_count > 1u) return 0;
                 ps->vgpso = pc->pso_slot;
@@ -804,7 +806,7 @@ static int an_dead_copy_scan_pass(const p_vk_pass_sched_t *an, const vk_dead_cop
                     ps->ds_cur[dh->set_idx + si] = did;
                     if (same_as_src) {
                         an_dead_copy_ds_ctx_t dctx = { an, src_root, chain_reads, chain_read_cnt };
-                        if (p_vk_descriptors_ds_for_each_binding(an->deps.desc, did, an_dead_copy_ds_cb, &dctx)) return 0;
+                        if (p_vk_descriptors_ds_for_each_tex_binding(an->deps.desc, did, an_dead_copy_ds_cb, &dctx)) return 0;
                     }
                 }
                 break;
@@ -839,6 +841,8 @@ static int an_dead_copy_scan_pass(const p_vk_pass_sched_t *an, const vk_dead_cop
                 const vk_cmd_draw_t *dc = (const vk_cmd_draw_t *)ch;
                 if (++ps->draws == 1u && dc->instance_count == 1u) {
                     ps->draw_is_idx = 0; ps->draw_cnt = dc->vertex_count; ps->first_vtx = dc->first_vertex;
+                } else if (!same_as_src && ps->draws > 1u) {
+                    return 0;
                 }
                 break;
             }
@@ -847,6 +851,8 @@ static int an_dead_copy_scan_pass(const p_vk_pass_sched_t *an, const vk_dead_cop
                 if (++ps->draws == 1u && dc->instance_count == 1u) {
                     ps->draw_is_idx = 1; ps->draw_cnt = dc->index_count;
                     ps->first_idx = dc->first_index; ps->vtx_off = dc->vertex_offset;
+                } else if (!same_as_src && ps->draws > 1u) {
+                    return 0;
                 }
                 break;
             }

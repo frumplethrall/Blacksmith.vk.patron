@@ -397,7 +397,7 @@ static int lv_build_step(vk_cmd_liveness_t *lv, const vk_cmd_hdr_t *ch, uint32_t
                     continue;
                 }
                 lv_ds_ctx_t lc = { lv, p };
-                if (p_vk_descriptors_ds_for_each_binding(lv->deps.desc, ds_id, lv_ds_bind_cb, &lc)) return 0;
+                if (p_vk_descriptors_ds_for_each_tex_binding(lv->deps.desc, ds_id, lv_ds_bind_cb, &lc)) return 0;
             }
             return 1;
         }

@@ -229,7 +229,7 @@ int vk_pass_hazards_vtex_is_dirty_or_read(const vk_pass_hazards_t *hz, uint32_t 
 int vk_pass_hazards_ds_has_dirty_tex(const vk_pass_hazards_t *hz, uint32_t ds_id) {
     if (ds_id == 0xFFFFFFFFu) return 1; /* bindless set bound persistently */
     if (!hz || !hz->desc || ds_id == 0u) return 0;
-    return p_vk_descriptors_ds_for_each_binding(hz->desc, ds_id, hz_ds_has_dirty_tex_cb, (void *)hz);
+    return p_vk_descriptors_ds_for_each_tex_binding(hz->desc, ds_id, hz_ds_has_dirty_tex_cb, (void *)hz);
 }
 
 void vk_pass_hazards_mark_vtex_read_mask(const vk_pass_hazards_t *hz, vk_hazard_read_mask_t *mask, uint32_t vtex_id) {
@@ -244,7 +244,7 @@ void vk_pass_hazards_mark_vtex_read_mask(const vk_pass_hazards_t *hz, vk_hazard_
 void vk_pass_hazards_mark_ds_reads(const vk_pass_hazards_t *hz, vk_hazard_read_mask_t *mask, uint32_t ds_id) {
     if (!hz || !hz->desc || !mask || ds_id == 0u) return;
     hz_ds_read_ctx_t rc = { hz, mask };
-    (void)p_vk_descriptors_ds_for_each_binding(hz->desc, ds_id, hz_mark_ds_reads_cb, &rc);
+    (void)p_vk_descriptors_ds_for_each_tex_binding(hz->desc, ds_id, hz_mark_ds_reads_cb, &rc);
 }
 
 int vk_pass_hazards_mask_test(const vk_hazard_read_mask_t *mask, uint32_t phys_slot) {
