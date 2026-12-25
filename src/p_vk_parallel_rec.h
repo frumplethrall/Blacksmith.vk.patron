@@ -18,9 +18,10 @@ extern "C" {
 
 struct bs_core_cmd;
 struct bs_core_cmd_enc;
-typedef struct bs_forge_display_service_v1 bs_forge_display_service_v1_t;
-typedef struct bs_forge_frame_contract_v1  bs_forge_frame_contract_v1_t;
-typedef struct bs_forge_shader_contract_v1 bs_forge_shader_contract_v1_t;
+typedef struct bs_forge_display_service_v1    bs_forge_display_service_v1_t;
+typedef struct bs_forge_frame_contract_v1     bs_forge_frame_contract_v1_t;
+typedef struct bs_forge_frame_stream_stitch_v1 bs_forge_frame_stream_stitch_v1_t;
+typedef struct bs_forge_shader_contract_v1    bs_forge_shader_contract_v1_t;
 typedef struct p_vk_kit_buffer             p_vk_kit_buffer_t;
 typedef struct p_vk_kit_pipe               p_vk_kit_pipe_t;
 typedef struct bs_anvil         bs_anvil_t;
@@ -35,9 +36,10 @@ typedef struct vk_parallel_rec  vk_parallel_rec_t;
 
 typedef struct vk_parallel_rec_deps {
     struct bs_core_cmd                  *core_cmd;
-    const bs_forge_display_service_v1_t *disp_svc;
-    const bs_forge_frame_contract_v1_t  *frame;
-    const bs_forge_shader_contract_v1_t *shader_vt;
+    const bs_forge_display_service_v1_t    *disp_svc;
+    const bs_forge_frame_contract_v1_t     *frame;
+    const bs_forge_frame_stream_stitch_v1_t *stream_stitch;
+    const bs_forge_shader_contract_v1_t    *shader_vt;
     const p_vk_kit_buffer_t             *mm;
     p_vk_kit_pipe_t                     *pipes;
     bs_anvil_t             *rg;
@@ -54,6 +56,7 @@ typedef struct vk_parallel_rec_deps {
     uint64_t           (*advance_frame_n)(void *cb_ctx, uint64_t explicit_fn);
     void               (*get_rt_target)(void *cb_ctx, uint32_t *out_slot, uint32_t *out_gen);
     int                (*has_primary_enc_begun)(void *cb_ctx);
+    int                (*has_uncommitted_work)(void *cb_ctx);
     struct bs_core_cmd_enc *(*take_primary_enc_if_begun)(void *cb_ctx);
     void                    (*mark_submits_pending)(void *cb_ctx);
     struct bs_core_cmd_enc *(*swap_active_enc)(void *cb_ctx, struct bs_core_cmd_enc *new_enc);
@@ -73,7 +76,8 @@ int      vk_parallel_rec_try_exec_op_async(vk_parallel_rec_t *pr, uint32_t vk_ki
                                            const void *in_body, uint32_t in_len,
                                            void *out_reply, uint32_t out_cap, uint32_t *out_len);
 int      vk_parallel_rec_begin_sync_op(vk_parallel_rec_t *pr);
-void     vk_parallel_rec_end_sync_op(vk_parallel_rec_t *pr, int sync_token, uint64_t synced_fn);
+void     vk_parallel_rec_end_sync_op(vk_parallel_rec_t *pr, int sync_token,
+                                     uint64_t synced_fn, int has_work);
 
 /* Parallel encoder batching & texture resolution */
 uint32_t vk_parallel_rec_drain_pending_locked(vk_parallel_rec_t *pr, struct bs_core_cmd_enc **out_encs,

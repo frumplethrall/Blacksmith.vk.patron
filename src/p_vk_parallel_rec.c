@@ -35,7 +35,7 @@
 typedef struct vk_async_item {
     uint32_t vk_kind;
     uint32_t in_len;
-    uint8_t  is_async_present;
+    uint8_t  async_commit_mode; /* 0 = normal op, 1 = Present (flags=0u), 2 = mid-frame (flags=2u) */
     uint8_t  pad[3];
     uint64_t explicit_fn;
     uint8_t *heap_body;
@@ -61,9 +61,46 @@ typedef struct vk_async_q {
     uint32_t         head;
     uint32_t         tail;
     uint32_t         count;
+    uint8_t          has_uncommitted_work;
     uint64_t         fn_seq;
     vk_async_item_t *items;
 } vk_async_q_t;
+
+static constexpr uint32_t kVkAsyncOpBase = VK_KIND_CREATE_SWAPCHAIN;
+static constexpr uint32_t kVkAsyncOpCap  = (VK_KIND_CREATE_RT_PIPE - VK_KIND_CREATE_SWAPCHAIN) + 1u;
+
+/* Fail-closed work classification: 1 = strictly CPU-only (never touches primary_enc,
+ * host_submits_pending, or anvil_stream clears); 0 / out-of-range = work-producing. */
+static constexpr uint8_t kVkOpPureCpu[41] = {
+    [VK_KIND_CREATE_BUFFER       - kVkAsyncOpBase] = 1u,
+    [VK_KIND_CREATE_IMAGE        - kVkAsyncOpBase] = 1u,
+    [VK_KIND_CREATE_SAMPLER      - kVkAsyncOpBase] = 1u,
+    [VK_KIND_CREATE_SHADER       - kVkAsyncOpBase] = 1u,
+    [VK_KIND_CREATE_PIPELINE     - kVkAsyncOpBase] = 1u,
+    [VK_KIND_DESTROY_RES         - kVkAsyncOpBase] = 1u,
+    [VK_KIND_CREATE_COMPUTE_PIPE - kVkAsyncOpBase] = 1u,
+    [VK_KIND_CREATE_BUFVIEW      - kVkAsyncOpBase] = 1u,
+    [VK_KIND_CREATE_IMG_VIEW     - kVkAsyncOpBase] = 1u,
+    [VK_KIND_CREATE_SHADER_CHUNK - kVkAsyncOpBase] = 1u,
+    [VK_KIND_DESTROY_SHADER      - kVkAsyncOpBase] = 1u,
+    [VK_KIND_DS_CTRL             - kVkAsyncOpBase] = 1u,
+    [VK_KIND_DS_UPDATE           - kVkAsyncOpBase] = 1u,
+    [VK_KIND_RP_CTRL             - kVkAsyncOpBase] = 1u,
+    [VK_KIND_PIPE_CACHE_CTRL     - kVkAsyncOpBase] = 1u,
+    [VK_KIND_HOST_IMG_TRANSITION - kVkAsyncOpBase] = 1u,
+    [VK_KIND_EVENT_CTRL          - kVkAsyncOpBase] = 1u,
+    [VK_KIND_FENCE_CTRL          - kVkAsyncOpBase] = 1u,
+    [VK_KIND_CMDPOOL_CTRL        - kVkAsyncOpBase] = 1u,
+    [VK_KIND_CMDBUF_CTRL         - kVkAsyncOpBase] = 1u,
+    [VK_KIND_NIBBLER_EVENT       - kVkAsyncOpBase] = 1u,
+    [VK_KIND_CREATE_RT_PIPE      - kVkAsyncOpBase] = 1u,
+};
+static_assert(sizeof(kVkOpPureCpu) == kVkAsyncOpCap);
+
+static int pr_vk_op_is_pure_cpu(uint32_t vk_kind) {
+    if (vk_kind < kVkAsyncOpBase || vk_kind >= kVkAsyncOpBase + kVkAsyncOpCap) return 0;
+    return kVkOpPureCpu[vk_kind - kVkAsyncOpBase] ? 1 : 0;
+}
 
 struct p_vk_rec_ctx {
     struct bs_core_cmd_enc *enc;
@@ -86,6 +123,18 @@ struct p_vk_rec_ctx {
     uint32_t           sc_x, sc_y, sc_w, sc_h;
     uint8_t            push_buf[256];
     uint32_t           push_len;
+    /* Per-CB Metal 4 Suspending/Resuming tracking (Rules 1..6 + Anvil batch check) */
+    uint8_t            stitch_has_prior_non_render;
+    uint8_t            stitch_starts_resuming;
+    uint8_t            stitch_ends_suspending;
+    uint8_t            stitch_has_spec;
+    uint32_t           stitch_pass_count;
+    uint32_t           stitch_pending_opts;
+    uint32_t           stitch_emitted_opts;
+    uint32_t           stitch_seg_flags;
+    bs_core_pass_desc_t stitch_desc;
+    bs_anvil_pass_ids_t stitch_ids;
+    bs_pass_sig_t       stitch_sig;
 };
 
 struct vk_parallel_rec {
@@ -167,8 +216,9 @@ static void pr_async_worker_main(void *arg) {
 
         uint64_t t0_w = bs_nibbler_station_begin(pr->d.nibbler);
         if (pr->d.lock_state) pr->d.lock_state(pr->d.cb_ctx);
-        if (item.is_async_present) {
-            if (pr->d.commit_frame) (void)pr->d.commit_frame(pr->d.cb_ctx, 0u, item.explicit_fn);
+        if (item.async_commit_mode != 0u) {
+            uint32_t cflags = (item.async_commit_mode == 2u) ? 2u : 0u;
+            if (pr->d.commit_frame) (void)pr->d.commit_frame(pr->d.cb_ctx, cflags, item.explicit_fn);
         } else {
             const void *body = item.heap_body ? (const void *)item.heap_body : (const void *)item.inline_body;
             if (pr->d.set_async_uma_override) {
@@ -275,29 +325,8 @@ static int pr_async_extract_uma_ref(uint32_t vk_kind, const void *in_body, uint3
     return 1;
 }
 
-static int pr_async_enqueue_locked(vk_parallel_rec_t *pr, uint32_t vk_kind,
-                                   const void *in_body, uint32_t in_len,
-                                   int is_async_present, uint64_t explicit_fn) {
+static int pr_async_wait_space_locked(vk_parallel_rec_t *pr, uint32_t vk_kind, uint32_t in_len) {
     vk_async_q_t *q = &pr->async_q;
-    uint8_t *heap = NULL;
-    if (!is_async_present && in_len > VK_ASYNC_INLINE_BYTES) {
-        heap = (uint8_t *)bs_mem_host_alloc(NULL, in_len, 16u);
-        if (!heap) return 0;
-        if (in_body) bs_mem_copy(NULL, heap, in_len, in_body, in_len);
-    }
-    uint8_t *uma_copy = NULL;
-    uint32_t uma_off = 0u, uma_len = 0u;
-    bs_vk_bulk_ref_t uref;
-    if (!is_async_present && pr->d.mm && pr_async_extract_uma_ref(vk_kind, in_body, in_len, &uref)) {
-        const void *src = p_vk_kit_buffer_uma_ptr(pr->d.mm, uref.offset, uref.length);
-        if (src) {
-            uma_copy = (uint8_t *)bs_mem_host_alloc(NULL, uref.length, 16u);
-            if (!uma_copy) { bs_mem_host_free(NULL, heap); return 0; }
-            bs_mem_copy(NULL, uma_copy, uref.length, src, uref.length);
-            uma_off = uref.offset;
-            uma_len = uref.length;
-        }
-    }
     if (q->count >= VK_ASYNC_Q_SLOTS && !q->stop) {
         uint64_t t0_sp = bs_nibbler_station_begin(pr->d.nibbler);
         while (q->count >= VK_ASYNC_Q_SLOTS && !q->stop) {
@@ -308,21 +337,47 @@ static int pr_async_enqueue_locked(vk_parallel_rec_t *pr, uint32_t vk_kind,
         bs_nibbler_station_end(pr->d.nibbler, "subsys.vk", "vk_async_q_full", 1000u, t0_sp,
                                vk_kind, in_len, __func__);
     }
-    if (q->stop) {
+    return q->stop ? 0 : 1;
+}
+
+static int pr_async_enqueue_locked(vk_parallel_rec_t *pr, uint32_t vk_kind,
+                                   const void *in_body, uint32_t in_len,
+                                   uint8_t async_commit_mode, uint64_t explicit_fn) {
+    vk_async_q_t *q = &pr->async_q;
+    uint8_t *heap = NULL;
+    if (async_commit_mode == 0u && in_len > VK_ASYNC_INLINE_BYTES) {
+        heap = (uint8_t *)bs_mem_host_alloc(NULL, in_len, 16u);
+        if (!heap) return 0;
+        if (in_body) bs_mem_copy(NULL, heap, in_len, in_body, in_len);
+    }
+    uint8_t *uma_copy = NULL;
+    uint32_t uma_off = 0u, uma_len = 0u;
+    bs_vk_bulk_ref_t uref;
+    if (async_commit_mode == 0u && pr->d.mm && pr_async_extract_uma_ref(vk_kind, in_body, in_len, &uref)) {
+        const void *src = p_vk_kit_buffer_uma_ptr(pr->d.mm, uref.offset, uref.length);
+        if (src) {
+            uma_copy = (uint8_t *)bs_mem_host_alloc(NULL, uref.length, 16u);
+            if (!uma_copy) { bs_mem_host_free(NULL, heap); return 0; }
+            bs_mem_copy(NULL, uma_copy, uref.length, src, uref.length);
+            uma_off = uref.offset;
+            uma_len = uref.length;
+        }
+    }
+    if (!pr_async_wait_space_locked(pr, vk_kind, in_len)) {
         bs_mem_host_free(NULL, heap);
         bs_mem_host_free(NULL, uma_copy);
         return 0;
     }
     vk_async_item_t *slot = &q->items[q->tail];
-    slot->vk_kind          = vk_kind;
-    slot->in_len           = in_len;
-    slot->is_async_present = (uint8_t)(is_async_present ? 1u : 0u);
-    slot->explicit_fn      = explicit_fn;
-    slot->heap_body        = heap;
-    slot->uma_copy         = uma_copy;
-    slot->uma_copy_off     = uma_off;
-    slot->uma_copy_len     = uma_len;
-    if (!is_async_present && in_len > 0u && in_len <= VK_ASYNC_INLINE_BYTES && in_body) {
+    slot->vk_kind           = vk_kind;
+    slot->in_len            = in_len;
+    slot->async_commit_mode = async_commit_mode;
+    slot->explicit_fn       = explicit_fn;
+    slot->heap_body         = heap;
+    slot->uma_copy          = uma_copy;
+    slot->uma_copy_off      = uma_off;
+    slot->uma_copy_len      = uma_len;
+    if (async_commit_mode == 0u && in_len > 0u && in_len <= VK_ASYNC_INLINE_BYTES && in_body) {
         bs_mem_copy(NULL, slot->inline_body, sizeof(slot->inline_body), in_body, in_len);
     }
     q->tail = (q->tail + 1u) & (VK_ASYNC_Q_SLOTS - 1u);
@@ -406,6 +461,67 @@ static int pr_mem_ctrl_requires_sync(const void *in_body, uint32_t in_len) {
     return (op == VK_MEM_CTRL_CREATE_SHARED || op == VK_MEM_CTRL_CREATE_DEV) ? 1 : 0;
 }
 
+static int pr_try_async_sync_commit(vk_parallel_rec_t *pr, const vk_ask_pkt_t *ask,
+                                    void *out_reply, uint32_t out_cap, uint32_t *out_len) {
+    vk_async_q_t *q = &pr->async_q;
+    if (ask->query_type != VK_ASK_SYNC_COMMIT) return 0;
+    if (ask->arg0 != 0u && !(ask->arg0 == 2u && (ask->arg1 == 0u || ask->arg1 == 1u))) return 0;
+
+    bs_lock_lock(&q->mtx);
+    if (q->sync_busy != 0u || (q->count == 0u && !q->worker_busy) || !q->started || q->stop) {
+        bs_lock_unlock(&q->mtx);
+        return 0;
+    }
+    int needs_slot = (ask->arg0 == 0u) ||
+                     (ask->arg0 == 2u && ask->arg1 == 0u &&
+                      (q->has_uncommitted_work || q->fn_seq == 0ull || ask->aux_u64 > q->fn_seq));
+    if (needs_slot) {
+        if (!pr_async_wait_space_locked(pr, VK_KIND_PRESENT, 0u) || q->sync_busy != 0u) {
+            bs_lock_unlock(&q->mtx);
+            return 0;
+        }
+    }
+    uint64_t committed_fn = 0ull, wait_fn = 0ull;
+    int ok = 1, enqueued = 0;
+    if (ask->arg0 == 0u) {
+        committed_fn = ++q->fn_seq;
+        q->has_uncommitted_work = 0u;
+        wait_fn = pr->d.record_present_wait_fn
+            ? pr->d.record_present_wait_fn(pr->d.cb_ctx, committed_fn, ask->arg1)
+            : committed_fn;
+        ok = pr_async_enqueue_locked(pr, VK_KIND_PRESENT, NULL, 0u, 1u, committed_fn);
+        enqueued = ok;
+    } else if (ask->arg1 == 1u) {
+        committed_fn = q->fn_seq;
+        wait_fn      = q->has_uncommitted_work ? (q->fn_seq + 1ull) : q->fn_seq;
+    } else {
+        int need_commit = (q->has_uncommitted_work || q->fn_seq == 0ull || ask->aux_u64 > q->fn_seq);
+        if (need_commit) {
+            uint64_t next_fn = (ask->aux_u64 > q->fn_seq) ? ask->aux_u64 : (q->fn_seq + 1ull);
+            q->fn_seq = next_fn;
+            q->has_uncommitted_work = 0u;
+            committed_fn = next_fn;
+            wait_fn      = next_fn;
+            ok = pr_async_enqueue_locked(pr, VK_KIND_PRESENT, NULL, 0u, 2u, next_fn);
+            enqueued = ok;
+        } else {
+            committed_fn = q->fn_seq;
+            wait_fn      = q->fn_seq;
+        }
+    }
+    bs_lock_unlock(&q->mtx);
+    if (enqueued) bs_waitword_wake_one(&q->work_ww);
+    if (!ok) return 0;
+    vk_ans_sync_pkt_t sans;
+    bs_mem_zero(NULL, &sans, sizeof(sans));
+    sans.qid          = ask->qid;
+    sans.committed_fn = committed_fn;
+    sans.wait_fn      = wait_fn;
+    bs_mem_copy(NULL, out_reply, out_cap, &sans, sizeof(sans));
+    if (out_len) *out_len = (uint32_t)sizeof(sans);
+    return 1;
+}
+
 int vk_parallel_rec_try_exec_op_async(vk_parallel_rec_t *pr, uint32_t vk_kind,
                                       const void *in_body, uint32_t in_len,
                                       void *out_reply, uint32_t out_cap, uint32_t *out_len) {
@@ -424,10 +540,13 @@ int vk_parallel_rec_try_exec_op_async(vk_parallel_rec_t *pr, uint32_t vk_kind,
             int still_want = (q->sync_busy == 0u) &&
                              ((vk_kind == VK_KIND_SUBMIT_CMDBUF) || (q->count > 0u || q->worker_busy));
             if (still_want && pr_async_ensure_started_locked(pr)) {
-                if (q->count == 0u && !q->worker_busy && pr->d.get_frame_n) {
-                    q->fn_seq = pr->d.get_frame_n(pr->d.cb_ctx);
+                if (q->count == 0u && !q->worker_busy) {
+                    if (pr->d.get_frame_n) q->fn_seq = pr->d.get_frame_n(pr->d.cb_ctx);
+                    q->has_uncommitted_work = (uint8_t)((!pr->d.has_uncommitted_work ||
+                                                         pr->d.has_uncommitted_work(pr->d.cb_ctx)) ? 1u : 0u);
                 }
-                int ok = pr_async_enqueue_locked(pr, vk_kind, in_body, in_len, 0, 0ull);
+                int ok = pr_async_enqueue_locked(pr, vk_kind, in_body, in_len, 0u, 0ull);
+                if (ok && !pr_vk_op_is_pure_cpu(vk_kind)) q->has_uncommitted_work = 1u;
                 bs_lock_unlock(&q->mtx);
                 if (ok) {
                     bs_waitword_wake_one(&q->work_ww);
@@ -439,46 +558,11 @@ int vk_parallel_rec_try_exec_op_async(vk_parallel_rec_t *pr, uint32_t vk_kind,
         }
     }
 
-    /* Path B: Zero-stall async Swapchain Present (mode=0) & timeline submit seq query (mode=2, arg1=1) */
+    /* Path B: Zero-stall async Present (mode=0), mid-frame commit (mode=2, arg1=0), & timeline seq query (mode=2, arg1=1) */
     if (vk_kind == VK_KIND_ASK && in_body && in_len >= sizeof(vk_ask_pkt_t) &&
         out_reply && out_cap >= sizeof(vk_ans_sync_pkt_t) &&
         __atomic_load_n(&q->active_flag, __ATOMIC_ACQUIRE) != 0u) {
-        const vk_ask_pkt_t *ask = (const vk_ask_pkt_t *)in_body;
-        if (ask->query_type == VK_ASK_SYNC_COMMIT &&
-            (ask->arg0 == 0u || (ask->arg0 == 2u && ask->arg1 == 1u))) {
-            bs_lock_lock(&q->mtx);
-            if (q->sync_busy == 0u && (q->count > 0u || q->worker_busy) && q->started && !q->stop) {
-                uint64_t committed_fn = 0ull;
-                uint64_t wait_fn      = 0ull;
-                int      ok           = 1;
-                int      enqueued     = 0;
-                if (ask->arg0 == 0u) {
-                    committed_fn = ++q->fn_seq;
-                    wait_fn = pr->d.record_present_wait_fn
-                        ? pr->d.record_present_wait_fn(pr->d.cb_ctx, committed_fn, ask->arg1)
-                        : committed_fn;
-                    ok = pr_async_enqueue_locked(pr, VK_KIND_PRESENT, NULL, 0u, 1, committed_fn);
-                    enqueued = ok;
-                } else {
-                    committed_fn = q->fn_seq;
-                    wait_fn      = q->fn_seq + 1ull;
-                }
-                bs_lock_unlock(&q->mtx);
-                if (enqueued) bs_waitword_wake_one(&q->work_ww);
-                if (ok) {
-                    vk_ans_sync_pkt_t sans;
-                    bs_mem_zero(NULL, &sans, sizeof(sans));
-                    sans.qid          = ask->qid;
-                    sans.committed_fn = committed_fn;
-                    sans.wait_fn      = wait_fn;
-                    bs_mem_copy(NULL, out_reply, out_cap, &sans, sizeof(sans));
-                    if (out_len) *out_len = (uint32_t)sizeof(sans);
-                    return 1;
-                }
-            } else {
-                bs_lock_unlock(&q->mtx);
-            }
-        }
+        return pr_try_async_sync_commit(pr, (const vk_ask_pkt_t *)in_body, out_reply, out_cap, out_len);
     }
     return 0;
 }
@@ -506,11 +590,13 @@ int vk_parallel_rec_begin_sync_op(vk_parallel_rec_t *pr) {
     return 0;
 }
 
-void vk_parallel_rec_end_sync_op(vk_parallel_rec_t *pr, int sync_token, uint64_t synced_fn) {
+void vk_parallel_rec_end_sync_op(vk_parallel_rec_t *pr, int sync_token,
+                                 uint64_t synced_fn, int has_work) {
     if (!pr || !sync_token) return;
     vk_async_q_t *q = &pr->async_q;
     bs_lock_lock(&q->mtx);
     if (synced_fn > q->fn_seq) q->fn_seq = synced_fn;
+    q->has_uncommitted_work = (uint8_t)(has_work ? 1u : 0u);
     if (q->sync_busy > 0u) q->sync_busy--;
     bs_lock_unlock(&q->mtx);
 }
@@ -674,9 +760,150 @@ static int pr_dyn_pass_needs_host(const uint8_t *cmd_bytes, uint32_t start, uint
     return 0;
 }
 
+static int pr_dyn_pass_has_trailing_ops(const uint8_t *cmd_bytes, uint32_t start, uint32_t byte_len) {
+    vk_cmd_iter_t it;
+    vk_cmd_iter_init(&it, cmd_bytes, start, byte_len);
+    const vk_cmd_hdr_t *sh;
+    int saw_end = 0;
+    while ((sh = vk_cmd_iter_next(&it, NULL)) != NULL) {
+        if (!saw_end) {
+            if (sh->op == VK_CMD_END_PASS || sh->op == VK_CMD_END_RP_HOST) saw_end = 1;
+            continue;
+        }
+        if (sh->op != VK_CMD_NOP) return 1;
+    }
+    return 0;
+}
+
+static void pr_reset_rec_stitch(p_vk_rec_ctx_t *rec) {
+    rec->stitch_has_prior_non_render = 0u;
+    rec->stitch_starts_resuming      = 0u;
+    rec->stitch_ends_suspending      = 0u;
+    rec->stitch_has_spec             = 0u;
+    rec->stitch_pass_count           = 0u;
+    rec->stitch_pending_opts         = 0u;
+    rec->stitch_emitted_opts         = 0u;
+    rec->stitch_seg_flags            = 0u;
+}
+
+static void pr_capture_dyn_stitch_spec(vk_parallel_rec_t *pr, p_vk_rec_ctx_t *rec,
+                                       const vk_cmd_begin_rendering_host_t *br,
+                                       const vk_wire_dyn_att_t *atts,
+                                       uint32_t seg_flags) {
+    bs_mem_zero(NULL, &rec->stitch_desc, sizeof(rec->stitch_desc));
+    bs_mem_zero(NULL, &rec->stitch_ids,  sizeof(rec->stitch_ids));
+    bs_mem_zero(NULL, &rec->stitch_sig,  sizeof(rec->stitch_sig));
+    uint32_t sc = 1u;
+    if (br->color_count > 0u && atts[0].tex_slot != 0u) {
+        uint32_t cg = 1u;
+        uint32_t cs = vk_parallel_rec_resolve_tex(pr, atts[0].tex_slot, &cg);
+        rec->stitch_desc.color_tex_slot = cs; rec->stitch_desc.color_tex_gen = cg;
+        rec->stitch_desc.load_action    = vk_map_load_op_to_core(atts[0].load_op);
+        rec->stitch_desc.store_action   = vk_map_store_op_to_core(atts[0].store_op);
+        rec->stitch_ids.color_id        = p_vk_images_resolve_id(pr->d.tex, cs, cg);
+        rec->stitch_ids.color_requested = 1u;
+        vk_tex_info_t ti;
+        if (p_vk_images_get_info(pr->d.tex, atts[0].tex_slot, &ti)) {
+            rec->stitch_sig.color_fmts[0] = (uint16_t)ti.pixel_format;
+            if (ti.sample_count > 1u) sc = ti.sample_count;
+        }
+        uint32_t ec = (br->color_count > 1u) ? (uint32_t)(br->color_count - 1u) : 0u;
+        if (ec > BS_CORE_MAX_COLOR_ATTS - 1u) ec = BS_CORE_MAX_COLOR_ATTS - 1u;
+        rec->stitch_desc.extra_color_count = ec;
+        for (uint32_t ei = 0u; ei < ec; ei++) {
+            if (atts[ei + 1u].tex_slot == 0u) continue;
+            uint32_t eg = 1u;
+            uint32_t es = vk_parallel_rec_resolve_tex(pr, atts[ei + 1u].tex_slot, &eg);
+            rec->stitch_desc.extra_colors[ei].tex_slot     = es;
+            rec->stitch_desc.extra_colors[ei].tex_gen      = eg;
+            rec->stitch_desc.extra_colors[ei].load_action  = vk_map_load_op_to_core(atts[ei + 1u].load_op);
+            rec->stitch_desc.extra_colors[ei].store_action = vk_map_store_op_to_core(atts[ei + 1u].store_op);
+            rec->stitch_ids.extra_ids[ei]                  = p_vk_images_resolve_id(pr->d.tex, es, eg);
+            rec->stitch_ids.extra_requested[ei]            = 1u;
+            if (p_vk_images_get_info(pr->d.tex, atts[ei + 1u].tex_slot, &ti)) {
+                rec->stitch_sig.color_fmts[ei + 1u] = (uint16_t)ti.pixel_format;
+            }
+        }
+    } else {
+        rec->stitch_desc.color_tex_slot = 0xFFFFFFFFu;
+    }
+    if (br->has_depth && atts[br->color_count].tex_slot != 0u) {
+        const vk_wire_dyn_att_t *da = &atts[br->color_count];
+        uint32_t dg = 1u;
+        uint32_t ds = vk_parallel_rec_resolve_tex(pr, da->tex_slot, &dg);
+        rec->stitch_desc.depth_tex_slot     = ds; rec->stitch_desc.depth_tex_gen = dg;
+        rec->stitch_desc.depth_load_action  = vk_map_load_op_to_core(da->load_op);
+        rec->stitch_desc.depth_store_action = vk_map_store_op_to_core(da->store_op);
+        rec->stitch_ids.depth_id            = p_vk_images_resolve_id(pr->d.tex, ds, dg);
+        rec->stitch_ids.depth_requested     = 1u;
+        vk_tex_info_t dti;
+        if (p_vk_images_get_info(pr->d.tex, da->tex_slot, &dti)) {
+            rec->stitch_sig.depth_fmt = (uint16_t)dti.pixel_format;
+            if (dti.sample_count > 1u) sc = dti.sample_count;
+        }
+    }
+    rec->stitch_sig.valid        = 1u;
+    rec->stitch_sig.sample_count = (uint8_t)sc;
+    rec->stitch_seg_flags        = seg_flags;
+    rec->stitch_has_spec         = 1u;
+}
+
+static uint32_t pr_scan_cb_stitch_opts(vk_parallel_rec_t *pr, p_vk_rec_ctx_t *rec,
+                                       const uint8_t *cmd_bytes, uint32_t byte_len) {
+    vk_cmd_iter_t it;
+    vk_cmd_iter_init(&it, cmd_bytes, 0u, byte_len);
+    const vk_cmd_hdr_t *sh;
+    uint32_t cur_off = 0u, pass_cnt = 0u;
+    int saw_non_render_before = (rec->stitch_has_prior_non_render != 0u);
+    const vk_cmd_begin_rendering_host_t *target_br = NULL;
+    uint32_t target_off = 0u;
+    int target_has_trail = 0;
+    while ((sh = vk_cmd_iter_next(&it, &cur_off)) != NULL) {
+        if (sh->op == VK_CMD_BEGIN_RENDERING_HOST && sh->size >= sizeof(vk_cmd_begin_rendering_host_t)) {
+            const vk_cmd_begin_rendering_host_t *br = (const vk_cmd_begin_rendering_host_t *)sh;
+            if ((br->reserved & 6u) != 0u && !target_br) {
+                target_br        = br;
+                target_off       = cur_off;
+                target_has_trail = pr_dyn_pass_has_trailing_ops(cmd_bytes, cur_off + sh->size, byte_len);
+            }
+            pass_cnt++;
+        } else if (sh->op == VK_CMD_BEGIN_PASS || sh->op == VK_CMD_BEGIN_RP_HOST) {
+            pass_cnt++;
+        } else if (!target_br && sh->op != VK_CMD_NOP && sh->op != VK_CMD_BIND_PIPE &&
+                   sh->op != VK_CMD_SET_VIEWPORT && sh->op != VK_CMD_SET_SCISSOR &&
+                   sh->op != VK_CMD_BIND_VB && sh->op != VK_CMD_BIND_IB &&
+                   sh->op != VK_CMD_PUSH_CONST && sh->op != VK_CMD_BIND_DS_HOST) {
+            saw_non_render_before = 1;
+        }
+    }
+    if (!target_br || target_br->layer_count > 1u || target_br->view_mask != 0u) return 0u;
+    uint32_t n_atts = (uint32_t)target_br->color_count + (uint32_t)(target_br->has_depth ? 1u : 0u);
+    if (target_br->h.size < sizeof(*target_br) + n_atts * sizeof(vk_wire_dyn_att_t)) return 0u;
+    int want_susp = (target_br->reserved & 2u) != 0u;
+    int want_res  = (target_br->reserved & 4u) != 0u;
+    int can_res   = want_res && (rec->stitch_pass_count == 0u && !saw_non_render_before);
+    int can_susp  = want_susp && !target_has_trail &&
+                    !(rec->stitch_starts_resuming && !can_res) &&
+                    !(pass_cnt > 1u && can_res);
+    uint32_t opts = (can_susp ? BS_CORE_PASS_OPT_SUSPENDING : 0u) |
+                    (can_res  ? BS_CORE_PASS_OPT_RESUMING   : 0u);
+    uint32_t seg_f = (saw_non_render_before ? BS_ANVIL_PAR_SEG_HAS_PRIOR_NON_RENDER : 0u) |
+                     (target_has_trail      ? BS_ANVIL_PAR_SEG_HAS_TRAIL_NON_RENDER : 0u) |
+                     (pass_cnt > 1u         ? BS_ANVIL_PAR_SEG_MULTI_PASS           : 0u) |
+                     (can_susp              ? BS_ANVIL_PAR_SEG_EXPLICIT_SUSPEND     : 0u) |
+                     (can_res               ? BS_ANVIL_PAR_SEG_EXPLICIT_RESUME      : 0u);
+    const vk_wire_dyn_att_t *atts = (const vk_wire_dyn_att_t *)(cmd_bytes + target_off + sizeof(*target_br));
+    pr_capture_dyn_stitch_spec(pr, rec, target_br, atts, seg_f);
+    return opts;
+}
+
 static int pr_exec_begin_rendering(vk_parallel_rec_t *pr, p_vk_rec_ctx_t *rec,
                                    const vk_cmd_hdr_t *ch, const uint8_t *cmd_bytes,
                                    uint32_t off, uint32_t byte_len) {
+    /* Route all Metal 4 Suspending/Resuming passes through the single canonical
+     * p_vk_renderpass_begin_dyn_view_ex + vk_pass_exec_begin_pass_view builder
+     * so every CB in a stitched chain emits bit-identical pass descriptors. */
+    if (rec->stitch_pending_opts != 0u) return 0;
     int has_draw = 0;
     if (pr_dyn_pass_needs_host(cmd_bytes, off + ch->size, byte_len, &has_draw)) return 0;
     if (ch->size < sizeof(vk_cmd_begin_rendering_host_t) || !pr->d.rg) return 1;
@@ -737,6 +964,7 @@ static int pr_exec_begin_rendering(vk_parallel_rec_t *pr, p_vk_rec_ctx_t *rec,
         }
         if (!has_effect) { rec->pass_open = 0; return 1; }
     }
+    rec->stitch_pass_count++;
     (void)vk_mtl_emit_pass(pr->d.frame, pr->d.rg, p_vk_images_resolve_id_cb, pr->d.tex, rec->enc, &bp, NULL, (bs_buf_id){ 0ull }, (bs_rate_map_id){ 0ull });
     rec->pass_open = 1;
     return 1;
@@ -880,11 +1108,13 @@ static int pr_exec_lockfree_cmd(vk_parallel_rec_t *pr, p_vk_rec_ctx_t *rec,
         case VK_CMD_DRAW_INDEXED:
             return pr_exec_lockfree_draw(pr, rec, ch);
         case VK_CMD_DISPATCH:
+            if (rec->stitch_pass_count == 0u) rec->stitch_has_prior_non_render = 1u;
             if (ch->size >= sizeof(vk_cmd_dispatch_t)) {
                 pr_exec_lockfree_dispatch(pr, rec, (const vk_cmd_dispatch_t *)ch);
             }
             return 1;
         case VK_CMD_COPY_BUF:
+            if (rec->stitch_pass_count == 0u) rec->stitch_has_prior_non_render = 1u;
             if (ch->size >= sizeof(vk_cmd_copy_buf_t) && pr->d.rg) {
                 pr_exec_lockfree_copy_buf(pr, rec, (const vk_cmd_copy_buf_t *)ch);
             }
@@ -909,9 +1139,12 @@ int vk_parallel_rec_exec_cmdbuf(vk_parallel_rec_t *pr, p_vk_rec_ctx_t *rec,
         if (pr->d.unlock_state) pr->d.unlock_state(pr->d.cb_ctx);
     }
     if (!rec->begun && pr->d.frame->enc_begin) {
+        pr_reset_rec_stitch(rec);
         pr->d.frame->enc_begin(rec->enc);
         rec->begun = 1;
     }
+    uint32_t cb_stitch_opts = pr_scan_cb_stitch_opts(pr, rec, cmd_bytes, byte_len);
+    rec->stitch_pending_opts = cb_stitch_opts;
     uint32_t off = 0u;
     const vk_cmd_hdr_t *ch;
     while ((ch = vk_cmd_stream_peek_at(cmd_bytes, off, byte_len)) != NULL) {
@@ -920,9 +1153,18 @@ int vk_parallel_rec_exec_cmdbuf(vk_parallel_rec_t *pr, p_vk_rec_ctx_t *rec,
             vk_cmd_exec_quiesce(pr->d.cmd_exec);
             struct bs_core_cmd_enc *prev = pr->d.swap_active_enc ? pr->d.swap_active_enc(pr->d.cb_ctx, rec->enc) : NULL;
             vk_cmd_exec_reset_handoff_state(pr->d.cmd_exec);
+            vk_cmd_exec_set_parallel_stitch(pr->d.cmd_exec, rec->stitch_pending_opts);
             uint32_t r_before = p_vk_descriptors_active_ring(pr->d.desc);
             vk_cmd_exec_run(pr->d.cmd_exec, cmd_bytes + off, byte_len - off);
+            vk_cmd_exec_set_parallel_stitch(pr->d.cmd_exec, 0u);
             vk_cmd_exec_quiesce(pr->d.cmd_exec);
+            if (rec->stitch_pending_opts != 0u) {
+                if (rec->stitch_pending_opts & BS_CORE_PASS_OPT_RESUMING)   rec->stitch_starts_resuming = 1u;
+                if (rec->stitch_pending_opts & BS_CORE_PASS_OPT_SUSPENDING) rec->stitch_ends_suspending = 1u;
+                rec->stitch_emitted_opts |= rec->stitch_pending_opts;
+                rec->stitch_pending_opts  = 0u;
+                rec->stitch_pass_count++;
+            }
             uint32_t r_after = p_vk_descriptors_active_ring(pr->d.desc);
             rec->used_desc_ring_mask |= (uint8_t)((1u << r_before) | (1u << r_after));
             if (pr->d.swap_active_enc) (void)pr->d.swap_active_enc(pr->d.cb_ctx, prev);
@@ -931,7 +1173,37 @@ int vk_parallel_rec_exec_cmdbuf(vk_parallel_rec_t *pr, p_vk_rec_ctx_t *rec,
         }
         off += ch->size;
     }
+    rec->stitch_pending_opts = 0u;
     return BS_FORGE_OK;
+}
+
+static void pr_validate_batch_with_anvil(vk_parallel_rec_t *pr, p_vk_rec_ctx_t *const *recs,
+                                         uint32_t rec_count) {
+    if (!pr || !pr->d.stream_stitch || !pr->d.stream_stitch->plan_parallel_stitch ||
+        !recs || rec_count == 0u || rec_count > 64u) return;
+    int any_stitched = 0;
+    for (uint32_t i = 0u; i < rec_count; i++) {
+        if (recs[i] && recs[i]->stitch_emitted_opts != 0u) { any_stitched = 1; break; }
+    }
+    if (!any_stitched) return;
+    bs_anvil_parallel_pass_info_t segs[64];
+    uint32_t planned[64];
+    bs_mem_zero(NULL, segs, (size_t)rec_count * sizeof(segs[0]));
+    for (uint32_t i = 0u; i < rec_count; i++) {
+        if (!recs[i] || !recs[i]->stitch_has_spec) continue;
+        bs_anvil_pass_spec_t sp = { &recs[i]->stitch_sig, &recs[i]->stitch_desc, NULL, &recs[i]->stitch_ids };
+        segs[i].first_pass = sp;
+        segs[i].last_pass  = sp;
+        segs[i].seg_flags  = recs[i]->stitch_seg_flags;
+    }
+    (void)pr->d.stream_stitch->plan_parallel_stitch(pr->d.rg, segs, rec_count, planned);
+    for (uint32_t i = 0u; i < rec_count; i++) {
+        if (recs[i] && recs[i]->stitch_emitted_opts != planned[i] && pr->d.nibbler) {
+            bs_nibbler_fault(pr->d.nibbler, "subsys.vk", BS_NIB_LEVEL_WARN,
+                             "par_stitch_plan_mismatch", __func__, i, recs[i]->stitch_emitted_opts,
+                             BS_NIB_FMT_U32, "planned_opts", planned[i]);
+        }
+    }
 }
 
 static void pr_commit_explicit_locked(vk_parallel_rec_t *pr, p_vk_rec_ctx_t *const *recs,
@@ -940,6 +1212,7 @@ static void pr_commit_explicit_locked(vk_parallel_rec_t *pr, p_vk_rec_ctx_t *con
     if (pr->pending_par_cnt > 0u && pr->pending_par_cnt + rec_count > 64u) {
         pr_flush_pending_locked(pr, 0ull);
     }
+    pr_validate_batch_with_anvil(pr, recs, rec_count);
     struct bs_core_cmd_enc *encs[65];
     uint8_t rmask = 0u;
     uint32_t n = vk_parallel_rec_drain_pending_locked(pr, encs, 64u, &rmask);
@@ -953,6 +1226,7 @@ static void pr_commit_explicit_locked(vk_parallel_rec_t *pr, p_vk_rec_ctx_t *con
             fvt->enc_end(recs[i]->enc);
             recs[i]->begun = 0;
         }
+        pr_reset_rec_stitch(recs[i]);
         encs[n++] = recs[i]->enc;
     }
     if (pr->d.advance_frame_n) (void)pr->d.advance_frame_n(pr->d.cb_ctx, frame_n);
@@ -977,7 +1251,12 @@ int vk_parallel_rec_commit(vk_parallel_rec_t *pr, p_vk_rec_ctx_t *const *recs,
         if (pr->d.unlock_state) pr->d.unlock_state(pr->d.cb_ctx);
         return BS_FORGE_OK;
     }
-    int need_flush = (pr->d.has_primary_enc_begun && pr->d.has_primary_enc_begun(pr->d.cb_ctx)) ||
+    int chains_pending = (pr->pending_par_cnt > 0u &&
+                          pr->pending_par_recs[pr->pending_par_cnt - 1u] != NULL &&
+                          pr->pending_par_recs[pr->pending_par_cnt - 1u]->stitch_ends_suspending != 0u &&
+                          recs[0] != NULL && recs[0]->stitch_starts_resuming != 0u);
+    int need_flush = (!chains_pending &&
+                      pr->d.has_primary_enc_begun && pr->d.has_primary_enc_begun(pr->d.cb_ctx)) ||
                      (pr->pending_par_cnt + rec_count > 64u);
     if (!need_flush) {
         for (uint32_t i = 0u; i < rec_count; i++) {
@@ -988,6 +1267,7 @@ int vk_parallel_rec_commit(vk_parallel_rec_t *pr, p_vk_rec_ctx_t *const *recs,
         }
     }
     if (need_flush) pr_flush_pending_locked(pr, 0ull);
+    pr_validate_batch_with_anvil(pr, recs, rec_count);
     for (uint32_t i = 0u; i < rec_count; i++) {
         if (!recs[i] || !recs[i]->enc) continue;
         if (recs[i]->begun && fvt->enc_end) {
