@@ -105,7 +105,7 @@ void         *p_vk_kit_buffer_slab_cpu_map(const p_vk_kit_buffer_t *mm, uint32_t
 int           p_vk_kit_buffer_slab_get_info(const p_vk_kit_buffer_t *mm, uint32_t slab_id, vk_mem_slab_info_t *out);
 int           p_vk_kit_buffer_slab_bind_image(p_vk_kit_buffer_t *mm, uint32_t slab_id, uint32_t img_id);
 
-/* Virtual Buffers (1..65535) & Sparse Buffers */
+/* Virtual Buffers (1..65535) & Sparse Buffers (resolve/get_info/avail_bytes use lock-free seqlock fast paths) */
 uint32_t      p_vk_kit_buffer_alloc_buf_id(p_vk_kit_buffer_t *mm, uint32_t mode, uint32_t wanted_id, uint32_t *out_gen);
 int           p_vk_kit_buffer_vbuf_create(p_vk_kit_buffer_t *mm, uint32_t vbuf_id, uint32_t vbuf_gen,
                                      uint32_t byte_size, uint32_t usage, uint64_t retire_frame);
