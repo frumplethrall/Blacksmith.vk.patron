@@ -146,7 +146,7 @@ typedef struct p_vk_util_slot_spec {
 #define P_VK_UD8 { P_VK_UD, P_VK_UD, P_VK_UD, P_VK_UD, P_VK_UD, P_VK_UD, P_VK_UD, P_VK_UD }
 #define P_VK_UE4 { "", "", "", "" }
 
-static constexpr p_vk_util_slot_spec_t kVkUtilTable[23] = {
+static constexpr p_vk_util_slot_spec_t kVkUtilTable[24] = {
     [0]                             = { P_VK_UD8, P_VK_UD4, P_VK_UD4, P_VK_UE4, 0u },
     [BS_SMELTER_UTIL_NOOP_GFX]      = { P_VK_UD8, P_VK_UD4, P_VK_UD4, { "vs_vk", "fs_vk", "", "" }, 0u },
     [BS_SMELTER_UTIL_NOOP_CS]       = { P_VK_UD8, P_VK_UD4, P_VK_UD4, { "cs_vk", "", "", "" }, 0u },
@@ -170,6 +170,7 @@ static constexpr p_vk_util_slot_spec_t kVkUtilTable[23] = {
     [BS_SMELTER_UTIL_RT_ENTRY]      = { { 20u, P_VK_UD, P_VK_UD, P_VK_UD, P_VK_UD, P_VK_UD, P_VK_UD, P_VK_UD }, P_VK_UD4, P_VK_UD4, { "rt_dispatch_vk", "", "", "" }, 0u },
     [BS_SMELTER_UTIL_RT_IND]        = { { 19u, 20u, 21u, 22u, 23u, P_VK_UD, P_VK_UD, P_VK_UD }, P_VK_UD4, P_VK_UD4, P_VK_UE4, 1u },
     [BS_SMELTER_UTIL_REPACK_TEX]    = { { 22u, P_VK_UD, P_VK_UD, P_VK_UD, P_VK_UD, P_VK_UD, P_VK_UD, P_VK_UD }, P_VK_UD4, P_VK_UD4, P_VK_UE4, 0u },
+    [BS_SMELTER_UTIL_UNPACK_LEGACY] = { P_VK_UD8, P_VK_UD4, P_VK_UD4, P_VK_UE4, 0u },
 };
 
 #undef P_VK_UD
@@ -177,12 +178,12 @@ static constexpr p_vk_util_slot_spec_t kVkUtilTable[23] = {
 #undef P_VK_UD8
 #undef P_VK_UE4
 
-_Static_assert(sizeof(kVkUtilTable) / sizeof(kVkUtilTable[0]) == (size_t)BS_SMELTER_UTIL_REPACK_TEX + 1u,
+_Static_assert(sizeof(kVkUtilTable) / sizeof(kVkUtilTable[0]) == (size_t)BS_SMELTER_UTIL_UNPACK_LEGACY + 1u,
                "kVkUtilTable out of sync with bs_smelter_util_kind_t");
 
 void p_vk_kit_spirv_util_cfg(bs_smelter_util_kind_t kind, bs_smelter_util_cfg_t *out) {
     if (!out) return;
-    uint32_t idx = ((uint32_t)kind <= (uint32_t)BS_SMELTER_UTIL_REPACK_TEX) ? (uint32_t)kind : 0u;
+    uint32_t idx = ((uint32_t)kind <= (uint32_t)BS_SMELTER_UTIL_UNPACK_LEGACY) ? (uint32_t)kind : 0u;
     const p_vk_util_slot_spec_t *sp = &kVkUtilTable[idx];
     out->size = (uint32_t)sizeof(*out);
     for (uint32_t i = 0u; i < 8u; i++) out->buf_slots[i] = sp->buf_slots[i];
