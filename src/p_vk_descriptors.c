@@ -262,8 +262,20 @@ uint32_t p_vk_descriptors_active_ring(const p_vk_descriptors_t *m)    { return m
 int      p_vk_descriptors_ring_has_allocs(const p_vk_descriptors_t *m) { return (m && m->stream && m->tongs_vt.stream_used_bytes(m->stream) > 0u) ? 1 : 0; }
 void p_vk_descriptors_note_ring_commit(p_vk_descriptors_t *m, uint32_t ring_idx, uint64_t commit_fn) {
     if (m && ring_idx < 3u && commit_fn > m->ring_commit_fn[ring_idx]) {
-        m->ring_commit_fn[ring_idx] = commit_fn; m->ring_wait_pending[ring_idx] = 1u;
+        m->ring_commit_fn[ring_idx] = commit_fn;
+        if (ring_idx != m->frame_ring_idx) m->ring_wait_pending[ring_idx] = 1u;
     }
+}
+
+void p_vk_descriptors_on_midframe_commit(p_vk_descriptors_t *m, uint64_t commit_fn) {
+    if (!m) return;
+    uint32_t r = m->frame_ring_idx;
+    if (p_vk_descriptors_ring_has_allocs(m) && commit_fn > m->ring_commit_fn[r]) {
+        m->ring_commit_fn[r] = commit_fn;
+    }
+    m->ring_argbuf_primed_enc[r] = NULL;
+    m->ring_ovf_bound_enc[r]     = NULL;
+    m->tongs_vt.stream_pass_cache_end(m->stream);
 }
 
 void p_vk_descriptors_advance_frame_ring(p_vk_descriptors_t *m) {
@@ -603,6 +615,10 @@ uint32_t p_vk_descriptors_alloc_dsl_id(p_vk_descriptors_t *m) {
     return m ? vk_desc_layout_alloc_dsl_id(m->layouts) : 0u;
 }
 
+uint32_t p_vk_descriptors_alloc_pl_id(p_vk_descriptors_t *m) {
+    return m ? vk_desc_layout_alloc_pl_id(m->layouts) : 0u;
+}
+
 uint32_t p_vk_descriptors_create_pool(p_vk_descriptors_t *m, uint32_t max_sets, uint32_t flags) {
     if (!m || !m->host_dpools || !m->dpool_pool) return 0u;
     uint32_t pid = vk_id_pool_alloc(m->dpool_pool, NULL, NULL);
@@ -905,6 +921,7 @@ static uint32_t desc_ring_alloc(p_vk_descriptors_t *m, uint32_t alloc_sz) {
             (void)m->tongs_vt.stream_begin(m->stream, r, 0u, 1u);
             m->ring_wait_pending[r] = 1u;
             desc_wait_ring_ready(m, r);
+            m->ring_argbuf_primed_enc[r] = NULL;
             m->ring_ovf_bound_enc[r] = NULL;
             struct bs_core_cmd_enc *cur_enc = desc_enc(m);
             bs_buf_id hbuf = desc_heap_buf(m);
@@ -926,6 +943,9 @@ static uint32_t desc_ring_alloc(p_vk_descriptors_t *m, uint32_t alloc_sz) {
             }
         } else {
             (void)m->tongs_vt.stream_begin(m->stream, r, 0u, 1u);
+            if (m->ring_commit_fn[r] != 0ull) m->ring_wait_pending[r] = 1u;
+            m->ring_argbuf_primed_enc[r] = NULL;
+            m->ring_ovf_bound_enc[r]     = NULL;
         }
     }
     desc_wait_ring_ready(m, r);

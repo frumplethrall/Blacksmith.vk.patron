@@ -114,6 +114,7 @@ void     p_vk_descriptors_ensure_bda_booted(p_vk_descriptors_t *m);
 uint32_t p_vk_descriptors_active_ring(const p_vk_descriptors_t *m);
 int      p_vk_descriptors_ring_has_allocs(const p_vk_descriptors_t *m);
 void     p_vk_descriptors_note_ring_commit(p_vk_descriptors_t *m, uint32_t ring_idx, uint64_t commit_fn);
+void     p_vk_descriptors_on_midframe_commit(p_vk_descriptors_t *m, uint64_t commit_fn);
 void     p_vk_descriptors_advance_frame_ring(p_vk_descriptors_t *m);
 void     p_vk_descriptors_retire_up_to(p_vk_descriptors_t *m, uint64_t done_frame);
 void     p_vk_descriptors_reset_cmdbuf_state(p_vk_descriptors_t *m);
@@ -143,6 +144,7 @@ void p_vk_descriptors_get_ovf_dirty_masks(const p_vk_descriptors_t *m, uint64_t 
 
 /* Descriptor control, updates, queries, ID allocation */
 uint32_t p_vk_descriptors_alloc_dsl_id(p_vk_descriptors_t *m);
+uint32_t p_vk_descriptors_alloc_pl_id(p_vk_descriptors_t *m);
 uint32_t p_vk_descriptors_create_pool(p_vk_descriptors_t *m, uint32_t max_sets, uint32_t flags);
 void     p_vk_descriptors_alloc_sets(p_vk_descriptors_t *m, uint32_t pool_id, uint32_t count,
                                 uint64_t single_dsl_id, const uint32_t *dsl_arr,
