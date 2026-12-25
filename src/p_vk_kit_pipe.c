@@ -241,33 +241,53 @@ typedef struct kp_wait_ctx {
     uint32_t         kind_idx;
     uint32_t         slot;
     uint32_t         want_gen;
+    uint32_t         alt_slot;
+    uint32_t         alt_gen;
 } kp_wait_ctx_t;
+
+/* Returns 0=pending, 1=ready(live handle at want_gen), 2=dead(failed/stale/invalid). */
+static int kp_slot_wait_state(p_vk_kit_pipe_t *kp, uint32_t kind_idx, uint32_t slot, uint32_t want_gen) {
+    if (!kp || kind_idx >= KP_TBL_COUNT || slot == 0u || slot >= kp->tbl[kind_idx].cap || want_gen == 0u) return 2;
+    const kp_page_t *pg = kp_tbl_get_page(&kp->tbl[kind_idx], slot);
+    if (!pg) return 0;
+    uint32_t lo = slot & KP_PAGE_MASK;
+    bs_lock_lock(&kp->lock);
+    uint32_t g   = pg->gen[lo];
+    uint32_t fg  = pg->failed_gen[lo];
+    uint64_t raw = pg->raw[lo];
+    bs_lock_unlock(&kp->lock);
+    if (g == want_gen && raw != 0ull) return 1;
+    return (g >= want_gen || fg >= want_gen) ? 2 : 0;
+}
 
 static int kp_wait_pred(void *vctx) {
     const kp_wait_ctx_t *w = (const kp_wait_ctx_t *)vctx;
-    p_vk_kit_pipe_t     *kp = w->kp;
-    if (__atomic_load_n(&kp->stop_requested, __ATOMIC_ACQUIRE) != 0u) return 1;
-    const kp_page_t *pg = kp_tbl_get_page(&kp->tbl[w->kind_idx], w->slot);
-    if (!pg) return 0;
-    uint32_t lo = w->slot & KP_PAGE_MASK;
-    bs_lock_lock(&kp->lock);
-    uint32_t g  = pg->gen[lo];
-    uint32_t fg = pg->failed_gen[lo];
-    bs_lock_unlock(&kp->lock);
-    return (g >= w->want_gen || fg >= w->want_gen) ? 1 : 0;
+    if (__atomic_load_n(&w->kp->stop_requested, __ATOMIC_ACQUIRE) != 0u) return 1;
+    int s0 = kp_slot_wait_state(w->kp, w->kind_idx, w->slot, w->want_gen);
+    int s1 = (w->alt_slot != 0u) ? kp_slot_wait_state(w->kp, w->kind_idx, w->alt_slot, w->alt_gen) : 2;
+    return (s0 == 1 || s1 == 1 || (s0 == 2 && s1 == 2)) ? 1 : 0;
+}
+
+static void kp_tbl_wait_resolve_pair(p_vk_kit_pipe_t *kp, uint32_t kind_idx,
+                                     uint32_t slot, uint32_t want_gen,
+                                     uint32_t alt_slot, uint32_t alt_gen,
+                                     uint64_t *out_raw, uint64_t *out_alt_raw) {
+    if (out_raw) *out_raw = 0ull;
+    if (out_alt_raw) *out_alt_raw = 0ull;
+    if (!kp || kind_idx >= KP_TBL_COUNT) return;
+    kp_wait_ctx_t wctx = { kp, kind_idx, slot, want_gen, alt_slot, alt_gen };
+    if (!kp_wait_pred(&wctx)) {
+        (void)bs_waitword_wait(&kp->pub_seq, kp_wait_pred, &wctx, 2000u);
+    }
+    if (out_raw && slot > 0u) *out_raw = kp_tbl_resolve_raw(kp, kind_idx, slot, want_gen, NULL);
+    if (out_alt_raw && alt_slot > 0u) *out_alt_raw = kp_tbl_resolve_raw(kp, kind_idx, alt_slot, alt_gen, NULL);
 }
 
 static uint64_t kp_tbl_wait_resolve_raw(p_vk_kit_pipe_t *kp, uint32_t kind_idx,
                                         uint32_t slot, uint32_t want_gen) {
-    if (!kp || kind_idx >= KP_TBL_COUNT) return 0ull;
-    const kp_table_t *t = &kp->tbl[kind_idx];
-    if (slot == 0u || slot >= t->cap) return 0ull;
-    uint32_t cur_gen = 0u;
-    uint64_t raw = kp_tbl_resolve_raw(kp, kind_idx, slot, want_gen, &cur_gen);
-    if (raw != 0ull || want_gen == 0u || cur_gen >= want_gen) return raw;
-    kp_wait_ctx_t wctx = { kp, kind_idx, slot, want_gen };
-    (void)bs_waitword_wait(&kp->pub_seq, kp_wait_pred, &wctx, 2000u);
-    return kp_tbl_resolve_raw(kp, kind_idx, slot, want_gen, NULL);
+    uint64_t raw = 0ull;
+    kp_tbl_wait_resolve_pair(kp, kind_idx, slot, want_gen, 0u, 0u, &raw, NULL);
+    return raw;
 }
 
 static void kp_tbl_mark_failed(p_vk_kit_pipe_t *kp, uint32_t kind_idx,
@@ -730,12 +750,18 @@ void p_vk_kit_pipe_resolve_pso_ids(p_vk_kit_pipe_t *kp, const bs_core_set_pso_t 
     out->diag_gen  = p->pso_gen;
     out->diag_oob  = (p->pso_slot == 0u || p->pso_slot >= kKpTblCaps[KP_TBL_PSO]) ? 1u : 0u;
     if (!kp) return;
+    int has_si = (p->stand_in_pso_slot > 0u && p->stand_in_pso_slot < kKpTblCaps[KP_TBL_PSO]) ? 1 : 0;
     if (!out->diag_oob) out->pso_id = p_vk_kit_pipe_resolve_pso(kp, p->pso_slot, p->pso_gen);
-    if (p->stand_in_pso_slot > 0u && p->stand_in_pso_slot < kKpTblCaps[KP_TBL_PSO]) {
-        out->standin_id = p_vk_kit_pipe_resolve_pso(kp, p->stand_in_pso_slot, p->stand_in_pso_gen);
-    }
+    if (has_si) out->standin_id = p_vk_kit_pipe_resolve_pso(kp, p->stand_in_pso_slot, p->stand_in_pso_gen);
     if (!out->diag_oob && !BS_PSO_ID_IS_VALID(out->pso_id) && !BS_PSO_ID_IS_VALID(out->standin_id)) {
-        out->pso_id = p_vk_kit_pipe_wait_resolve_pso(kp, p->pso_slot, p->pso_gen);
+        uint64_t r0 = 0ull, r1 = 0ull;
+        kp_tbl_wait_resolve_pair(kp, KP_TBL_PSO, p->pso_slot, p->pso_gen,
+                                 has_si ? p->stand_in_pso_slot : 0u,
+                                 has_si ? p->stand_in_pso_gen : 0u, &r0, &r1);
+        out->pso_id     = (bs_pso_id){ r0 };
+        out->standin_id = (bs_pso_id){ r1 };
+    } else if (!out->diag_oob && has_si && !BS_PSO_ID_IS_VALID(out->standin_id)) {
+        out->standin_id = p_vk_kit_pipe_wait_resolve_pso(kp, p->stand_in_pso_slot, p->stand_in_pso_gen);
     }
 }
 
