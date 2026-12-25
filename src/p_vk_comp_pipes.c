@@ -9,6 +9,7 @@
 #include "p_vk_shader_sched.h"
 #include "p_vk_descriptors.h"
 #include "p_vk_internal.h"
+#include "p_vk_id_pool.h"
 #include "p_vk_kit_pipe.h"
 #include "p_vk_slot_lru.h"
 #include "p_vk_disk_cache.h"
@@ -46,6 +47,7 @@ struct p_vk_comp_pipes {
     bs_mem_t           *mem;
     p_vk_comp_pipes_deps_t deps;
     vk_host_cpso_t     *host_cpsos;
+    vk_id_pool_t       *cpso_pool;
     uint32_t            cpso_cap;
     p_vk_slot_lru_t    *lru;
     vk_spec_ubo_data_t *cpso_spec;
@@ -70,21 +72,29 @@ static int cpso_ensure_spec(p_vk_comp_pipes_t *cm, uint32_t slot) {
     return 1;
 }
 
+static int cpso_grow(uint32_t old_cap, uint32_t new_cap, void *ctx) {
+    p_vk_comp_pipes_t *cm = (p_vk_comp_pipes_t *)ctx;
+    if (!cm || new_cap <= old_cap || new_cap > VK_MAX_HOST_CPSO) return 0;
+    if (cm->host_cpsos && new_cap <= cm->cpso_cap) return 1;
+    uint32_t copy_n = (cm->cpso_cap < new_cap) ? cm->cpso_cap : new_cap;
+    vk_host_cpso_t *ncp = (vk_host_cpso_t *)bs_mem_host_calloc(cm->mem, new_cap, sizeof(vk_host_cpso_t));
+    if (!ncp) return 0;
+    if (cm->host_cpsos && copy_n > 0u) {
+        (void)bs_mem_copy(cm->mem, ncp, (uint64_t)new_cap * sizeof(vk_host_cpso_t),
+                          cm->host_cpsos, (uint64_t)copy_n * sizeof(vk_host_cpso_t));
+        bs_mem_host_free(cm->mem, cm->host_cpsos);
+    }
+    cm->host_cpsos = ncp;
+    cm->cpso_cap   = new_cap;
+    return 1;
+}
+
 static int cpso_ensure(p_vk_comp_pipes_t *cm, uint32_t vid) {
     if (!cm || vid == 0u || vid >= VK_MAX_HOST_CPSO) return 0;
     if (vid < cm->cpso_cap && cm->host_cpsos) return 1;
     uint32_t nc = cm->cpso_cap ? cm->cpso_cap : VK_CPSO_INIT_CAP;
     while (nc <= vid) nc = (nc <= VK_MAX_HOST_CPSO / 2u) ? (nc * 2u) : VK_MAX_HOST_CPSO;
-    vk_host_cpso_t *ncp = (vk_host_cpso_t *)bs_mem_host_calloc(cm->mem, nc, sizeof(vk_host_cpso_t));
-    if (!ncp) return 0;
-    if (cm->host_cpsos && cm->cpso_cap > 0u) {
-        (void)bs_mem_copy(cm->mem, ncp, (uint64_t)nc * sizeof(vk_host_cpso_t),
-                          cm->host_cpsos, (uint64_t)cm->cpso_cap * sizeof(vk_host_cpso_t));
-        bs_mem_host_free(cm->mem, cm->host_cpsos);
-    }
-    cm->host_cpsos = ncp;
-    cm->cpso_cap   = nc;
-    return 1;
+    return cpso_grow(cm->cpso_cap, nc, cm);
 }
 
 static uint64_t cpso_frame_n(const p_vk_comp_pipes_t *cm) {
@@ -109,8 +119,11 @@ p_vk_comp_pipes_t *p_vk_comp_pipes_create(const p_vk_comp_pipes_deps_t *deps) {
     cm->deps       = *deps;
     cm->cpso_cap   = (VK_CPSO_INIT_CAP < VK_MAX_HOST_CPSO) ? VK_CPSO_INIT_CAP : VK_MAX_HOST_CPSO;
     cm->host_cpsos = (vk_host_cpso_t *)bs_mem_host_calloc(NULL, cm->cpso_cap, sizeof(vk_host_cpso_t));
+    vk_id_pool_cfg_t pcfg = { 1u, cm->cpso_cap, VK_MAX_HOST_CPSO, 0u, 0u };
+    cm->cpso_pool  = vk_id_pool_create(&pcfg);
     cm->lru        = p_vk_slot_lru_create(VK_INT_CPSO_BASE, VK_INT_CPSO_MAX);
-    if (!cm->host_cpsos || !cm->lru) {
+    if (!cm->host_cpsos || !cm->cpso_pool || !cm->lru) {
+        vk_id_pool_destroy(cm->cpso_pool);
         p_vk_slot_lru_destroy(cm->lru);
         bs_mem_host_free(NULL, cm->host_cpsos);
         bs_mem_host_free(NULL, cm);
@@ -130,6 +143,7 @@ void p_vk_comp_pipes_destroy(p_vk_comp_pipes_t *cm) {
     bs_mem_t *mem = cm->mem;
     p_vk_slot_lru_for_each_allocated(cm->lru, cpso_destroy_slot_cb, cm);
     p_vk_slot_lru_destroy(cm->lru);
+    vk_id_pool_destroy(cm->cpso_pool);
     bs_mem_host_free(mem, cm->cpso_spec);
     bs_mem_host_free(mem, cm->host_cpsos);
     bs_mem_host_free(mem, cm);
@@ -299,6 +313,24 @@ static void cpso_precompile_ir(p_vk_comp_pipes_t *cm, const vk_host_cpso_t *hc, 
     }
 }
 
+uint32_t p_vk_comp_pipes_alloc_id(p_vk_comp_pipes_t *cm) {
+    if (!cm || !cm->cpso_pool) return 0u;
+    uint32_t id = vk_id_pool_alloc(cm->cpso_pool, cpso_grow, cm);
+    if (id == 0u || !cm->host_cpsos || id >= cm->cpso_cap) return 0u;
+    (void)bs_mem_zero(cm->mem, &cm->host_cpsos[id], sizeof(cm->host_cpsos[id]));
+    return id;
+}
+
+static void cpso_clear_slot(p_vk_comp_pipes_t *cm, uint32_t vcpso_id) {
+    if (!cm || !cm->host_cpsos || vcpso_id == 0u || vcpso_id >= cm->cpso_cap) return;
+    vk_host_cpso_t *hc = &cm->host_cpsos[vcpso_id];
+    if (!hc->valid) return;
+    p_vk_slot_lru_release(cm->lru, hc->phys_slot, vcpso_id);
+    uint32_t mid = hc->cs_mod_id;
+    (void)bs_mem_zero(cm->mem, hc, sizeof(*hc));
+    p_vk_shader_sched_shader_release_ref(cm->deps.comp, mid);
+}
+
 void p_vk_comp_pipes_create_cpso(p_vk_comp_pipes_t *cm, const vk_create_compute_pipe_pkt_t *p) {
     if (!cm || !p) return;
     uint32_t vid   = p->pso_slot;
@@ -307,7 +339,8 @@ void p_vk_comp_pipes_create_cpso(p_vk_comp_pipes_t *cm, const vk_create_compute_
         p_vk_shader_sched_signal_fence(cm->deps.comp, fence);
         return;
     }
-    if (cm->host_cpsos[vid].valid) p_vk_comp_pipes_destroy_cpso(cm, vid);
+    if (cm->cpso_pool) (void)vk_id_pool_claim(cm->cpso_pool, vid);
+    if (cm->host_cpsos[vid].valid) cpso_clear_slot(cm, vid);
     vk_host_cpso_t *hc = &cm->host_cpsos[vid];
     (void)bs_mem_zero(cm->mem, hc, sizeof(*hc));
     hc->valid         = 1u;
@@ -357,13 +390,9 @@ void p_vk_comp_pipes_ensure_cpso(p_vk_comp_pipes_t *cm, uint32_t vcpso_id, uint3
 }
 
 void p_vk_comp_pipes_destroy_cpso(p_vk_comp_pipes_t *cm, uint32_t vcpso_id) {
-    if (!cm || !cm->host_cpsos || vcpso_id == 0u || vcpso_id >= cm->cpso_cap) return;
-    vk_host_cpso_t *hc = &cm->host_cpsos[vcpso_id];
-    if (!hc->valid) return;
-    p_vk_slot_lru_release(cm->lru, hc->phys_slot, vcpso_id);
-    uint32_t mid = hc->cs_mod_id;
-    (void)bs_mem_zero(cm->mem, hc, sizeof(*hc));
-    p_vk_shader_sched_shader_release_ref(cm->deps.comp, mid);
+    if (!cm || vcpso_id == 0u || vcpso_id >= VK_MAX_HOST_CPSO) return;
+    cpso_clear_slot(cm, vcpso_id);
+    if (cm->cpso_pool) vk_id_pool_free(cm->cpso_pool, vcpso_id);
 }
 
 int p_vk_comp_pipes_get_wg(const p_vk_comp_pipes_t *cm, uint32_t vcpso_id, uint32_t out_wg[3]) {

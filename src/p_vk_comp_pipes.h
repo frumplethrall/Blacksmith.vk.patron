@@ -38,6 +38,7 @@ typedef struct p_vk_comp_pipes_deps {
 p_vk_comp_pipes_t *p_vk_comp_pipes_create(const p_vk_comp_pipes_deps_t *deps);
 void           p_vk_comp_pipes_destroy(p_vk_comp_pipes_t *cm);
 
+uint32_t p_vk_comp_pipes_alloc_id(p_vk_comp_pipes_t *cm);
 void     p_vk_comp_pipes_create_cpso(p_vk_comp_pipes_t *cm, const vk_create_compute_pipe_pkt_t *p);
 void     p_vk_comp_pipes_ensure_cpso(p_vk_comp_pipes_t *cm, uint32_t vcpso_id,
                                  uint32_t *out_slot, uint32_t *out_gen);
