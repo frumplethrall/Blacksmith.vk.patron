@@ -142,18 +142,6 @@ bool spv_op_is_ext_side_effect(uint32_t op) {
   return false;
 }
 
-bool spv_has_bda_cap(const uint32_t *words, uint32_t word_count) {
-  SpvCursor cur;
-  if (!spv_cursor_init(&cur, words, word_count)) return false;
-  SpvInst ins;
-  while (spv_cursor_next(&cur, &ins)) {
-    const uint32_t *iw = &words[ins.pos];
-    if (ins.op == 17u && ins.len >= 2u && iw[1] == 5347u) return true;
-    if (ins.op == 54u || ins.op == 19u || ins.op == 59u) break;
-  }
-  return false;
-}
-
 bool spv_str_contains(const char *s, size_t max_len, const char *needle) {
   size_t nlen = std::strlen(needle);
   if (nlen == 0u || max_len < nlen) return false;
@@ -167,6 +155,43 @@ bool spv_str_contains(const char *s, size_t max_len, const char *needle) {
     }
     if (ok) return true;
   }
+  return false;
+}
+
+bool spv_sc_is_local_write(uint32_t sc) {
+  return sc == kScOutput || sc == kScWorkgroup || sc == kScPrivate || sc == kScFunction || sc == kScTaskPayloadWorkgroupEXT;
+}
+
+bool spv_op_is_ptr_chain(uint32_t op) { return op == 65u || op == 66u || op == 67u || op == 70u || op == 83u; }
+bool spv_op_is_unsafe_ptr_cast(uint32_t op) { return op == 120u || op == 121u || op == 122u || op == 123u || op == 124u; }
+
+bool spv_se_step(const uint32_t *iw, uint32_t op, uint32_t len, uint32_t bound, uint8_t *tags) {
+  constexpr uint8_t kTy = 1u, kVal = 2u;
+  if (spv_op_is_ext_side_effect(op)) return true;
+  if (op == 14u && len >= 2u && iw[1] != 0u && iw[1] != 5348u) return true;
+  if ((op == 16u || op == 331u) && len >= 3u && iw[2] == 11u) return true;
+  if (op == 11u && len >= 3u && spv_str_contains((const char *)&iw[2], (size_t)(len - 2u) * 4u, "DebugPrintf")) return true;
+  if ((op == 71u && len >= 3u && iw[2] == 36u) || (op == 72u && len >= 4u && iw[3] == 36u)) return true;
+  if (op == 32u) { if (len >= 4u && iw[1] < bound && spv_sc_is_local_write(iw[2])) tags[iw[1]] |= kTy; return false; }
+  if (op == 59u) {
+    if (len >= 4u && iw[1] < bound && iw[2] < bound && spv_sc_is_local_write(iw[3]) && (tags[iw[1]] & kTy)) tags[iw[2]] |= kVal;
+    return false;
+  }
+  if (op == 55u || op == 245u) {
+    if (len >= 3u && iw[1] < bound && iw[2] < bound && (tags[iw[1]] & kTy)) tags[iw[2]] |= kVal;
+    return false;
+  }
+  if (spv_op_is_ptr_chain(op)) {
+    if (len >= 4u && iw[1] < bound && iw[2] < bound && iw[3] < bound && (tags[iw[1]] & kTy) && (tags[iw[3]] & kVal)) tags[iw[2]] |= kVal;
+    return false;
+  }
+  if (op == 169u) {
+    if (len >= 6u && iw[1] < bound && iw[2] < bound && iw[4] < bound && iw[5] < bound &&
+        (tags[iw[1]] & kTy) && (tags[iw[4]] & kVal) && (tags[iw[5]] & kVal)) tags[iw[2]] |= kVal;
+    return false;
+  }
+  if (spv_op_is_unsafe_ptr_cast(op)) return len < 3u || (iw[1] < bound && (tags[iw[1]] & kTy) != 0u);
+  if (op == 62u || op == 63u || op == 64u) return len < (op == 64u ? 4u : 3u) || iw[1] >= bound || (tags[iw[1]] & kVal) == 0u;
   return false;
 }
 
@@ -564,45 +589,14 @@ uint8_t p_vk_kit_spirv_spv_has_side_effects(const uint32_t *w, uint32_t wc) {
   forge_air::SpvCursor cur;
   if (!forge_air::spv_cursor_init(&cur, w, wc)) return 1u;
   uint32_t bound = w[3];
-  if (bound == 0u || bound > 65536u) return 1u;
-  if (forge_air::spv_has_bda_cap(w, wc)) return 1u;
-  bs_mem::Vec<uint8_t> non_wr(bound, 0u), buf_blk(bound, 0u);
-  uint8_t has_se = 0u;
+  if (bound == 0u || bound > 262144u) return 1u;
+  bs_mem::Vec<uint8_t> tags(bound, 0u);
+  if (tags.size() < bound) return 1u;
   forge_air::SpvInst ins;
   while (forge_air::spv_cursor_next(&cur, &ins)) {
-    const uint32_t *iw = &w[ins.pos];
-    if (forge_air::spv_op_is_ext_side_effect(ins.op)) { has_se = 1u; break; }
-    if (ins.op == 16u && ins.len >= 3u && iw[2] == 11u) { has_se = 1u; break; }
-    if (ins.op == 71u && ins.len >= 3u && iw[1] < bound) {
-      if (iw[2] == 24u) non_wr[iw[1]] = 1u;
-      else if (iw[2] == 3u) buf_blk[iw[1]] = 1u;
-    } else if (ins.op == 72u && ins.len >= 4u && iw[1] < bound && iw[3] == 24u) {
-      non_wr[iw[1]] = 1u;
-    }
+    if (forge_air::spv_se_step(&w[ins.pos], ins.op, ins.len, bound, tags.data())) return 1u;
   }
-  if (!has_se && forge_air::spv_cursor_init(&cur, w, wc)) {
-    bs_mem::Vec<uint32_t> ptr_pointee(bound, 0u);
-    while (forge_air::spv_cursor_next(&cur, &ins)) {
-      const uint32_t *iw = &w[ins.pos];
-      if (ins.op == 32u && ins.len >= 4u && iw[1] < bound) {
-        ptr_pointee[iw[1]] = iw[3];
-      } else if (ins.op == 59u && ins.len >= 4u) {
-        uint32_t ty = iw[1], id = iw[2], sc = iw[3];
-        if (sc == 12u) {
-          uint32_t st = (ty < bound) ? ptr_pointee[ty] : 0u;
-          bool ro = ((id < bound) && non_wr[id]) || (st < bound && non_wr[st]);
-          if (!ro) { has_se = 1u; break; }
-        } else if (sc == 2u) {
-          uint32_t st = (ty < bound) ? ptr_pointee[ty] : 0u;
-          if (st < bound && buf_blk[st]) {
-            bool ro = ((id < bound) && non_wr[id]) || non_wr[st];
-            if (!ro) { has_se = 1u; break; }
-          }
-        }
-      }
-    }
-  }
-  return has_se;
+  return cur.error ? 1u : 0u;
 }
 
 static void scan_meta_record_bi(uint32_t bi, uint32_t tid, uint32_t bound, bool has_tag,
