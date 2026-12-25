@@ -46,7 +46,8 @@ void            p_vk_util_pipes_destroy(p_vk_util_pipes_t *c);
 /* Lazy internal PSO caches */
 uint16_t p_vk_util_pipes_get_standin(p_vk_util_pipes_t *c, uint32_t color_fmt,
                                   uint32_t extra_cnt, const uint32_t *extra_fmts,
-                                  uint32_t sc, uint32_t depth_only, uint32_t is_mesh);
+                                  uint32_t sc, uint32_t depth_only, uint32_t is_mesh,
+                                  uint32_t *out_gen);
 uint32_t p_vk_util_pipes_get_blit(p_vk_util_pipes_t *c, vk_blit_pso_kind_t kind,
                                uint32_t mtl_fmt, uint32_t *out_gen);
 uint32_t p_vk_util_pipes_get_clear(p_vk_util_pipes_t *c, const vk_clear_pso_desc_t *desc,

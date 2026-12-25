@@ -66,10 +66,11 @@ static uint32_t cache_next_gen(uint32_t prev_gen) {
     return (g == 0u) ? 1u : g;
 }
 
-static void cache_submit_async(const p_vk_util_pipes_t *c, uint32_t job_kind, const void *data, uint32_t len) {
+static int cache_submit_async(const p_vk_util_pipes_t *c, uint32_t job_kind, const void *data, uint32_t len) {
     if (c && c->deps.submit_async) {
-        (void)c->deps.submit_async(c->deps.cb_ctx, job_kind, data, len);
+        return c->deps.submit_async(c->deps.cb_ctx, job_kind, data, len);
     }
+    return -1;
 }
 
 p_vk_util_pipes_t *p_vk_util_pipes_create(const p_vk_util_pipes_deps_t *deps) {
@@ -117,7 +118,9 @@ void p_vk_util_pipes_destroy(p_vk_util_pipes_t *c) {
 
 uint16_t p_vk_util_pipes_get_standin(p_vk_util_pipes_t *c, uint32_t color_fmt,
                                   uint32_t extra_cnt, const uint32_t *extra_fmts,
-                                  uint32_t sc, uint32_t depth_only, uint32_t is_mesh) {
+                                  uint32_t sc, uint32_t depth_only, uint32_t is_mesh,
+                                  uint32_t *out_gen) {
+    if (out_gen) *out_gen = 0u;
     if (!c) return 0u;
     if (sc == 0u) sc = 1u;
     if (extra_cnt > BS_CORE_MAX_COLOR_ATTS - 1u) extra_cnt = BS_CORE_MAX_COLOR_ATTS - 1u;
@@ -131,6 +134,7 @@ uint16_t p_vk_util_pipes_get_standin(p_vk_util_pipes_t *c, uint32_t color_fmt,
     if (lo == 0ull && hi == 0ull) lo = 1ull;
     for (uint32_t i = 0u; i < c->standin_pso_cnt; i++) {
         if (c->standin_psos[i].key_lo == lo && c->standin_psos[i].key_hi == hi) {
+            if (out_gen) *out_gen = c->standin_psos[i].gen;
             return (uint16_t)(VK_INT_STANDIN_PSO_BASE + i);
         }
     }
@@ -164,7 +168,10 @@ uint16_t p_vk_util_pipes_get_standin(p_vk_util_pipes_t *c, uint32_t color_fmt,
         job.compile_lib     = c->standin_lib_sent ? 0u : 1u;
         c->standin_lib_sent = 1u;
     }
-    cache_submit_async(c, c->deps.job_compile_standin, &job, (uint32_t)sizeof(job));
+    if (cache_submit_async(c, c->deps.job_compile_standin, &job, (uint32_t)sizeof(job)) != 0) {
+        if (c->deps.pipes) p_vk_kit_pipe_fail_pso(c->deps.pipes, job.pso_slot, job.pso_gen);
+    }
+    if (out_gen) *out_gen = gen;
     return (uint16_t)job.pso_slot;
 }
 

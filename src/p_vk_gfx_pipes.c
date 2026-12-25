@@ -137,6 +137,7 @@ typedef struct vk_rpso_phys_meta {
     uint8_t            has_side_effects;
     uint8_t            uses_draw_id;
     uint16_t           standin_slot;
+    uint32_t           standin_gen;
     vk_spec_ubo_data_t vs_spec;
     vk_spec_ubo_data_t fs_spec;
 } vk_rpso_phys_meta_t;
@@ -724,9 +725,10 @@ static void gpso_materialize(p_vk_gfx_pipes_t *m, uint32_t vgpso_id, vk_host_gps
             pm->standin_slot = p_vk_util_pipes_get_standin(m->cache, loc0_unused ? 0u : job.color_format,
                 depth_only ? 0u : job.extra_color_count,
                 job.extra_color_formats, job.sample_count, (uint32_t)depth_only,
-                (pso_is_obj_mesh(&job) || job.is_mesh) ? 1u : 0u);
+                (pso_is_obj_mesh(&job) || job.is_mesh) ? 1u : 0u, &pm->standin_gen);
         } else {
             pm->standin_slot = 0u;
+            pm->standin_gen  = 0u;
         }
     }
     hg->tpl.vs_lib_slot   = job.vs_lib_slot;
@@ -1746,9 +1748,11 @@ static void pso_build_mrt_var_job(p_vk_gfx_pipes_t *m, const vk_pipe_compile_job
             vpm->standin_slot = p_vk_util_pipes_get_standin(m->cache,
                 loc0_unused ? 0u : want_fmt0,
                 depth_only ? 0u : want_ec, extra_fmts,
-                want_sc, (uint32_t)depth_only, (pso_is_obj_mesh(bj) || bj->is_mesh) ? 1u : 0u);
+                want_sc, (uint32_t)depth_only, (pso_is_obj_mesh(bj) || bj->is_mesh) ? 1u : 0u,
+                &vpm->standin_gen);
         } else {
             vpm->standin_slot = 0u;
+            vpm->standin_gen  = 0u;
         }
     }
     int fs_shape_chg = (vj->color_format != bj->color_format || vj->extra_color_count != bj->extra_color_count ||
